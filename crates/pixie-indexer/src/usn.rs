@@ -47,8 +47,10 @@ pub fn parse_records(mut buf: &[u8], mut out: impl FnMut(Record)) {
             let name_off = u16_at(rec, 58) as usize;
             if name_off + name_len <= len {
                 let units: Vec<u16> = rec[name_off..name_off + name_len]
-                    .chunks_exact(2)
-                    .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|c| u16::from_le_bytes(*c))
                     .collect();
                 out(Record {
                     frn: u64_at(rec, 8),
