@@ -41,12 +41,65 @@ cargo run --release -p pixie
 Pixie opens once at start, then hides until you press the hotkey.
 Type `> quit` to stop it.
 
+## Whole-drive file search (Windows)
+
+Files come from **pixie-indexer**, a small Windows service. It reads each
+NTFS drive's file table once at start (a few seconds for a million files),
+keeps every name in memory (roughly 50 MB per million files), and follows the
+drive's change journal, so new, renamed and deleted files show up at once
+without rescanning. The launcher asks it on every keystroke over a local
+pipe; the launcher itself never runs as administrator.
+
+Install it once, from a terminal opened with **Run as administrator**:
+
+```powershell
+cargo build --release -p pixie-indexer
+.\target\release\pixie-indexer.exe install
+```
+
+`install` copies the program to `C:\Program Files\Pixie`, registers the
+"Pixie Indexer" service and starts it; it then starts with Windows. Run
+`install` again after building a new version to update it, and
+`pixie-indexer uninstall` to remove it. The log is
+`C:\ProgramData\Pixie\indexer.log`.
+
+Without the service, Pixie falls back to scanning your home folder.
+
+Other commands (no administrator needed unless noted):
+
+| Command | Does |
+| --- | --- |
+| `pixie-indexer status` | Shows whether the indexer is ready, how many names it holds and its memory |
+| `pixie-indexer query dwnld rpt` | Searches through the running indexer, as the launcher does, and times it |
+| `pixie-indexer run` | Runs the indexer in the terminal instead of as a service (administrator) |
+| `pixie-indexer bench C:` | Reads a drive and times search per keystroke, without starting a server (administrator) |
+| `pixie-indexer run --dir PATH` | Indexes one folder with a plain walk, on any OS (no live updates) |
+
+What the indexer does with what it sees:
+
+- Only names are indexed, never file contents.
+- Only local, signed-in users can connect. Other people's profile folders
+  in `C:\Users` are left out of each user's results.
+- Hidden and system folders, and folders such as `node_modules`, `.git`,
+  `target`, temp folders and caches, are kept but ranked low.
+
+### How search works
+
+Each keystroke checks every name with a 64-bit "which letters does it
+contain" mask, then a letters-in-order check, then scores what survives
+with fzf-style matching (nucleo). One or two letters leave half the drive,
+so a rough pre-rank keeps the best 2,000 first. Folder paths are searched
+only when names alone give fewer than 50 results, or when a word contains
+`\` or `/`: `proj\rep` means a folder matching `proj`, then a name
+matching `rep`.
+
 ## Settings
 
 `config.txt` in `%APPDATA%\pixie` (Windows) or `~/.config/pixie` (Linux):
 
 ```text
 hotkey = Alt+Space
+# Only used without the indexer service
 scan_limit = 400000
 ```
 
@@ -58,19 +111,15 @@ already owns it, Pixie says so when it starts.
 | Crate | What it holds |
 | --- | --- |
 | `crates/pixie-core` | Query parsing, fuzzy ranking (on top of `nucleo-matcher`), frecency, calculator. No OS calls. |
+| `crates/pixie-index` | The whole-drive name index and its per-keystroke search, and the messages between launcher and indexer. No OS calls beyond the standard library. |
+| `crates/pixie-indexer` | The indexer service: NTFS file table and change journal, named pipe, service install. |
 | `crates/pixie` | The Slint window, global hotkey, sources of results, and launching. |
-| `crates/speed-spike` | Throwaway benchmark: reads every file name on a drive from the NTFS file table and times search per keystroke. |
-
-In this first version, files come from a background scan of the home folder
-(hidden folders and folders such as `node_modules` are skipped). The planned
-indexer service, which reads the NTFS file table and change journal on
-Windows and uses fanotify on Debian, will replace that scan and feed the same
-index.
 
 ### Not done yet
 
-- Tray icon and starting with the computer
-- The indexer service (whole drives, live updates)
+- Tray icon and starting with the computer (the indexer service already starts with Windows)
+- Saving the index to disk, so the indexer starts without rereading drives
+- Indexing on Debian (fanotify), drives that are not NTFS, and network drives
 - Typo tolerance (one wrong letter), Shift+Enter to run as administrator, rename
 - `pixie toggle` for Wayland desktops, where apps can't grab a global key
 - Light theme and a settings window

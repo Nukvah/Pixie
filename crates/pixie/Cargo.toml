@@ -6,6 +6,7 @@ description = "Pixie: a keyboard-first launcher"
 
 [dependencies]
 pixie-core = { path = "../pixie-core" }
+pixie-index = { path = "../pixie-index" }
 slint = { version = "1.19", features = ["unstable-winit-030"] }
 global-hotkey = "0.7"
 opener = { version = "0.8", features = ["reveal"] }

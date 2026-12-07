@@ -5,6 +5,7 @@
 
 mod actions;
 mod config;
+mod files;
 mod sources;
 
 use std::cell::RefCell;
@@ -15,7 +16,8 @@ use std::time::{Duration, Instant};
 use global_hotkey::hotkey::HotKey;
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
 use pixie_core::rank::Frecency;
-use pixie_core::{calc, Hit, Index, ItemKind, Query};
+use pixie_core::{calc, Hit, Index, Item, ItemKind, Query};
+use pixie_index::proto::WireHit;
 use slint::winit_030::{winit, WinitWindowAccessor};
 use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 
@@ -26,9 +28,18 @@ const LIMIT: usize = 50;
 /// A re-summon within this time keeps the last query.
 const KEEP_QUERY: Duration = Duration::from_secs(60);
 
+/// One result row: an item from the launcher's own index (apps, settings,
+/// commands, recent files) or a file the indexer service found.
+struct Found {
+    item: Item,
+    score: u32,
+    name_hits: Vec<usize>,
+    location_hits: Vec<usize>,
+}
+
 /// What the result rows currently stand for.
 enum Shown {
-    Hits(Vec<Hit>),
+    Hits(Vec<Found>),
     Calc(String),
     Web(String),
     Nothing,
@@ -44,9 +55,26 @@ struct App {
     had_focus: bool,
     scanning: bool,
     hotkey_label: String,
+    /// File search through the indexer service.
+    files: files::Remote,
+    /// Number of the latest query sent to the indexer.
+    gen: u32,
+    /// Results of the current query from the launcher's own index.
+    local: Vec<Hit>,
+    /// Results of the latest answered query from the indexer.
+    remote: Vec<WireHit>,
+    /// A query is out to the indexer and not answered yet.
+    remote_pending: bool,
+    /// Shown in the footer while the indexer is still reading drives.
+    files_note: Option<String>,
 }
 
 type Shared = Rc<RefCell<App>>;
+
+thread_local! {
+    /// Lets answers from the file search thread reach the window.
+    static UI: RefCell<Option<(slint::Weak<AppWindow>, Shared)>> = const { RefCell::new(None) };
+}
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cfg = config::load();
@@ -56,8 +84,26 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut items = sources::apps();
     items.extend(sources::settings());
     items.extend(sources::commands());
+    let frecency = Frecency::load(&frecency_path());
+    // With the indexer running, files come from it; without, from a scan
+    // of the home folder as before.
+    let indexer = files::available();
+    if indexer {
+        items.extend(sources::recent_files(&frecency, &items));
+    }
     let mut index = Index::new(items);
-    index.set_frecency(Frecency::load(&frecency_path()));
+    index.set_frecency(frecency);
+    let remote = files::Remote::start(|answer| {
+        let _ = slint::invoke_from_event_loop(move || {
+            UI.with(|u| {
+                if let Some((w, a)) = u.borrow().as_ref() {
+                    if let Some(ui) = w.upgrade() {
+                        on_files(&ui, a, answer);
+                    }
+                }
+            });
+        });
+    });
 
     let app: Shared = Rc::new(RefCell::new(App {
         index,
@@ -65,12 +111,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         hidden_at: None,
         visible: false,
         had_focus: false,
-        scanning: true,
+        scanning: !indexer,
         hotkey_label: cfg.hotkey.clone(),
+        files: remote,
+        gen: 0,
+        local: Vec::new(),
+        remote: Vec::new(),
+        remote_pending: false,
+        files_note: None,
     }));
+    UI.with(|u| *u.borrow_mut() = Some((ui.as_weak(), app.clone())));
 
     let (tx, rx) = mpsc::channel();
-    sources::scan_home(tx, cfg.scan_limit);
+    if !indexer {
+        sources::scan_home(tx, cfg.scan_limit);
+    }
 
     // Typing.
     {
@@ -100,7 +155,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let Some(hit) = hits.get(row as usize) else {
                 return;
             };
-            let acts = actions::actions_for(&a.index.items()[hit.idx]);
+            let acts = actions::actions_for(&hit.item);
             let rows: Vec<Action> = acts
                 .iter()
                 .map(|x| Action {
@@ -121,15 +176,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let a = a.borrow();
                 let Shown::Hits(hits) = &a.shown else { return };
                 hits.get(row as usize).map(|h| {
-                    let item = a.index.items()[h.idx].clone();
-                    (
-                        h.idx,
-                        actions::actions_for(&item).get(act as usize).copied(),
-                        item,
-                    )
+                    let item = h.item.clone();
+                    (actions::actions_for(&item).get(act as usize).copied(), item)
                 })
             };
-            let Some((idx, Some(act), item)) = picked else {
+            let Some((Some(act), item)) = picked else {
                 return;
             };
             match actions::run(act, &item) {
@@ -138,7 +189,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         act,
                         actions::Act::Open | actions::Act::OpenWith | actions::Act::Reveal
                     ) {
-                        remember(&a, idx);
+                        remember(&a, &item);
                     }
                     ui.set_show_actions(false);
                     if act == actions::Act::Trash {
@@ -304,9 +355,9 @@ fn place_and_focus(ui: &AppWindow) {
     });
 }
 
-fn remember(app: &Shared, idx: usize) {
+fn remember(app: &Shared, item: &Item) {
     let mut a = app.borrow_mut();
-    a.index.record_open(idx);
+    a.index.record_open_item(item);
     if let Err(e) = a.index.frecency().save(&frecency_path()) {
         eprintln!("pixie: could not save history: {e}");
     }
@@ -316,8 +367,107 @@ fn frecency_path() -> std::path::PathBuf {
     config::dir().join("history.tsv")
 }
 
-/// Runs the current query and fills the rows.
+/// Runs the current query on the launcher's own index, asks the indexer
+/// for files, and fills the rows. File results join in when they arrive.
 fn refresh(ui: &AppWindow, app: &Shared) {
+    let query = Query::parse(&ui.get_query());
+    {
+        let mut a = app.borrow_mut();
+        a.local = match &query {
+            Query::Calc(_) => Vec::new(),
+            q => a.index.search(q, LIMIT),
+        };
+        match &query {
+            Query::Search { text, ext } if !text.is_empty() => {
+                a.gen = a.gen.wrapping_add(1);
+                let q = files::Query {
+                    gen: a.gen,
+                    text: text.clone(),
+                    ext: ext.clone(),
+                    limit: LIMIT as u16,
+                };
+                a.files.search(q);
+                // The previous file results stay until the new ones
+                // arrive, a few milliseconds later, so the list does not
+                // flicker while typing.
+                a.remote_pending = true;
+            }
+            _ => {
+                a.remote.clear();
+                a.remote_pending = false;
+            }
+        }
+    }
+    render(ui, app);
+}
+
+/// An answer from the indexer arrived on the UI thread.
+fn on_files(ui: &AppWindow, app: &Shared, answer: files::Answer) {
+    {
+        let mut a = app.borrow_mut();
+        match answer {
+            files::Answer::Hits {
+                gen,
+                hits,
+                ready,
+                entries,
+            } => {
+                a.files_note = (!ready)
+                    .then(|| format!("Reading drives… {} files so far", group(entries as usize)));
+                if gen != a.gen || !a.remote_pending {
+                    return;
+                }
+                a.remote = hits;
+            }
+            files::Answer::Unavailable { gen } => {
+                if gen != a.gen {
+                    return;
+                }
+                a.remote.clear();
+            }
+        }
+        a.remote_pending = false;
+        if !a.visible {
+            return;
+        }
+    }
+    render(ui, app);
+}
+
+/// Local and indexer results, best first, without duplicates.
+fn merged(a: &App) -> Vec<Found> {
+    let mut out: Vec<Found> = a
+        .local
+        .iter()
+        .map(|h| Found {
+            item: a.index.items()[h.idx].clone(),
+            score: h.score,
+            name_hits: h.name_hits.clone(),
+            location_hits: h.location_hits.clone(),
+        })
+        .collect();
+    let locals = out.len();
+    for w in &a.remote {
+        let item = files::item(w);
+        if out[..locals].iter().any(|f| f.item.target == item.target) {
+            continue;
+        }
+        let to_usize = |v: &[u16]| v.iter().map(|&x| x as usize).collect();
+        out.push(Found {
+            score: w.score + a.index.boost_for(&item),
+            name_hits: to_usize(&w.name_hits),
+            location_hits: to_usize(&w.location_hits),
+            item,
+        });
+    }
+    // Stable: on equal scores, apps and commands stay first.
+    out.sort_by_key(|f| std::cmp::Reverse(f.score));
+    out.truncate(LIMIT);
+    out
+}
+
+/// Fills the rows from what is known now.
+fn render(ui: &AppWindow, app: &Shared) {
     let text = ui.get_query().to_string();
     let query = Query::parse(&text);
     let mut a = app.borrow_mut();
@@ -346,18 +496,23 @@ fn refresh(ui: &AppWindow, app: &Shared) {
             }
         },
         _ => {
-            let hits = a.index.search(&query, LIMIT);
-            for h in &hits {
-                let it = &a.index.items()[h.idx];
+            let found = merged(&a);
+            for f in &found {
                 rows.push(Row {
-                    name: segments(&it.name, &h.name_hits),
-                    location: segments(&it.location, &h.location_hits),
-                    badge: it.kind.label().into(),
-                    kind: kind_name(it.kind).into(),
+                    name: segments(&f.item.name, &f.name_hits),
+                    location: segments(&f.item.location, &f.location_hits),
+                    badge: f.item.kind.label().into(),
+                    kind: kind_name(f.item.kind).into(),
                 });
             }
             match &query {
-                Query::Search { text, .. } if hits.is_empty() && !text.is_empty() => {
+                // Files may still be on their way.
+                Query::Search { text, .. }
+                    if found.is_empty() && a.remote_pending && !text.is_empty() =>
+                {
+                    Shown::Nothing
+                }
+                Query::Search { text, .. } if found.is_empty() && !text.is_empty() => {
                     status = "No apps or files match.".into();
                     rows.push(Row {
                         name: segments(&format!("Search the web for “{text}”"), &[]),
@@ -367,7 +522,7 @@ fn refresh(ui: &AppWindow, app: &Shared) {
                     });
                     Shown::Web(text.clone())
                 }
-                Query::Empty if hits.is_empty() => {
+                Query::Empty if found.is_empty() => {
                     if !a.hotkey_label.is_empty() {
                         status = format!(
                             "Type to search apps and files. Press {} from any app to come back.",
@@ -376,14 +531,15 @@ fn refresh(ui: &AppWindow, app: &Shared) {
                     }
                     Shown::Nothing
                 }
-                _ => Shown::Hits(hits),
+                _ => Shown::Hits(found),
             }
         }
     };
 
-    let summary = match (&a.shown, a.scanning) {
-        (_, true) => format!("Indexing… {} items", group(a.index.len())),
-        (Shown::Hits(h), false) if !text.trim().is_empty() => format!("{} results", h.len()),
+    let summary = match (&a.shown, a.scanning, &a.files_note) {
+        (_, true, _) => format!("Indexing… {} items", group(a.index.len())),
+        (_, _, Some(note)) => note.clone(),
+        (Shown::Hits(h), false, None) if !text.trim().is_empty() => format!("{} results", h.len()),
         _ => String::new(),
     };
     drop(a);
@@ -405,21 +561,21 @@ fn activate(ui: &AppWindow, app: &Shared, row: usize, mode: &str) {
             Shown::Nothing => return,
             Shown::Hits(hits) => {
                 let Some(h) = hits.get(row) else { return };
-                let item = &a.index.items()[h.idx];
+                let item = &h.item;
                 let r = match mode {
                     "reveal" if has_path(item.kind) => actions::run(actions::Act::Reveal, item),
                     "copy" => actions::run(actions::Act::CopyPath, item),
                     _ => actions::open(item),
                 };
                 // Copying a path is not "using" the item.
-                r.map(|_| (mode != "copy").then_some(h.idx))
+                r.map(|_| (mode != "copy").then(|| item.clone()))
             }
         }
     };
     match result {
         Ok(used) => {
-            if let Some(idx) = used {
-                remember(app, idx);
+            if let Some(item) = used {
+                remember(app, &item);
             }
             hide(ui, app);
         }

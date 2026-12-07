@@ -4,7 +4,8 @@
 //! ```text
 //! # Key that summons Pixie
 //! hotkey = Alt+Space
-//! # How many files and folders the home scan keeps at most
+//! # Without the indexer service: how many files and folders the
+//! # home-folder scan keeps at most
 //! scan_limit = 400000
 //! ```
 

@@ -95,6 +95,27 @@ impl Index {
         }
     }
 
+    /// Remembers that the user opened an item that may not be in this
+    /// index (a file found by the indexer service), and adds it so it is
+    /// listed among recent items.
+    pub fn record_open_item(&mut self, item: &Item) {
+        let key = frecency_key(item);
+        self.frecency.record(&key, now_secs());
+        if !self
+            .items
+            .iter()
+            .any(|i| i.target == item.target && i.kind == item.kind)
+        {
+            self.extend([item.clone()]);
+        }
+    }
+
+    /// The boost frecency gives an item now. Lets results ranked elsewhere
+    /// (by the indexer) be merged with this index's results.
+    pub fn boost_for(&self, item: &Item) -> u32 {
+        self.frecency_boost(item, now_secs())
+    }
+
     /// Returns up to `limit` results for the query, best first.
     /// Calculator queries return nothing here; the UI evaluates them.
     pub fn search(&mut self, query: &Query, limit: usize) -> Vec<Hit> {
@@ -317,6 +338,17 @@ impl Frecency {
         }
     }
 
+    /// Keys with the highest weight now, best first.
+    pub fn top_keys(&self, n: usize, now: u64) -> Vec<String> {
+        let mut v: Vec<(f64, &String)> = self
+            .entries
+            .keys()
+            .map(|k| (self.weight(k, now), k))
+            .collect();
+        v.sort_by(|a, b| b.0.total_cmp(&a.0));
+        v.into_iter().take(n).map(|(_, k)| k.clone()).collect()
+    }
+
     pub fn record(&mut self, key: &str, now: u64) {
         let w = self.weight(key, now) + 1.0;
         self.entries.insert(key.to_string(), (w, now));
@@ -503,6 +535,31 @@ mod tests {
         let recent = ix.search(&Query::Empty, 10);
         assert_eq!(recent.len(), 1);
         assert_eq!(recent[0].idx, reports);
+    }
+
+    #[test]
+    fn items_opened_from_elsewhere_are_remembered() {
+        let mut ix = index();
+        let found = Item::new(
+            "Lumen.txt",
+            p(&["data", "Cobalt"]),
+            p(&["data", "Cobalt", "Lumen.txt"]),
+            ItemKind::File,
+        );
+        assert_eq!(ix.boost_for(&found), 0);
+        ix.record_open_item(&found);
+        ix.record_open_item(&found);
+        assert!(ix.boost_for(&found) > 0);
+        assert_eq!(
+            ix.items().iter().filter(|i| i.name == "Lumen.txt").count(),
+            1
+        );
+        let recent = ix.search(&Query::Empty, 10);
+        assert_eq!(ix.items()[recent[0].idx].name, "Lumen.txt");
+        assert_eq!(
+            ix.frecency().top_keys(5, now_secs()),
+            vec![found.target.to_string_lossy().into_owned()]
+        );
     }
 
     #[test]
