@@ -59,6 +59,7 @@ already owns it, Pixie says so when it starts.
 | --- | --- |
 | `crates/pixie-core` | Query parsing, fuzzy ranking (on top of `nucleo-matcher`), frecency, calculator. No OS calls. |
 | `crates/pixie` | The Slint window, global hotkey, sources of results, and launching. |
+| `crates/speed-spike` | Throwaway benchmark: reads every file name on a drive from the NTFS file table and times search per keystroke. |
 
 In this first version, files come from a background scan of the home folder
 (hidden folders and folders such as `node_modules` are skipped). The planned
