@@ -1,0 +1,17 @@
+[package]
+name = "pixie"
+version.workspace = true
+edition.workspace = true
+description = "Pixie: a keyboard-first launcher"
+
+[dependencies]
+pixie-core = { path = "../pixie-core" }
+slint = { version = "1.19", features = ["unstable-winit-030"] }
+global-hotkey = "0.7"
+opener = { version = "0.8", features = ["reveal"] }
+arboard = { version = "3", default-features = false }
+dirs = "6"
+trash = "5"
+
+[build-dependencies]
+slint-build = "1.19"

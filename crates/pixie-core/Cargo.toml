@@ -1,0 +1,8 @@
+[package]
+name = "pixie-core"
+version.workspace = true
+edition.workspace = true
+description = "Query parsing, fuzzy ranking and the calculator behind Pixie"
+
+[dependencies]
+nucleo-matcher = "0.3"
