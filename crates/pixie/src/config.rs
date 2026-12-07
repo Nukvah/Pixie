@@ -1,0 +1,76 @@
+//! Settings file: `config.txt` in Pixie's config folder
+//! (`%APPDATA%\pixie` on Windows, `~/.config/pixie` on Linux).
+//!
+//! ```text
+//! # Key that summons Pixie
+//! hotkey = Alt+Space
+//! # How many files and folders the home scan keeps at most
+//! scan_limit = 400000
+//! ```
+
+use std::path::PathBuf;
+
+pub struct Config {
+    pub hotkey: String,
+    pub scan_limit: usize,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        // Ctrl+Space is taken by code editors and input methods; the design
+        // picks Alt+Space as the safer default.
+        Config {
+            hotkey: "Alt+Space".into(),
+            scan_limit: 400_000,
+        }
+    }
+}
+
+pub fn dir() -> PathBuf {
+    dirs::config_dir()
+        .unwrap_or_else(std::env::temp_dir)
+        .join("pixie")
+}
+
+pub fn load() -> Config {
+    let text = std::fs::read_to_string(dir().join("config.txt")).unwrap_or_default();
+    parse(&text)
+}
+
+pub fn parse(text: &str) -> Config {
+    let mut c = Config::default();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.starts_with('#') {
+            continue;
+        }
+        let Some((k, v)) = line.split_once('=') else {
+            continue;
+        };
+        match (k.trim(), v.trim()) {
+            ("hotkey", v) if !v.is_empty() => c.hotkey = v.to_string(),
+            ("scan_limit", v) => {
+                if let Ok(n) = v.parse() {
+                    c.scan_limit = n;
+                }
+            }
+            _ => {}
+        }
+    }
+    c
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_settings_and_ignores_the_rest() {
+        let c = parse("# comment\nhotkey = Ctrl+Space\nscan_limit=1000\nmystery = 1\nbroken");
+        assert_eq!(c.hotkey, "Ctrl+Space");
+        assert_eq!(c.scan_limit, 1000);
+        let d = parse("hotkey =\nscan_limit = lots");
+        assert_eq!(d.hotkey, "Alt+Space");
+        assert_eq!(d.scan_limit, 400_000);
+    }
+}
