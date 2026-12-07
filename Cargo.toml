@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/pixie-core", "crates/pixie"]
+members = ["crates/pixie-core", "crates/pixie", "crates/speed-spike"]
 
 [workspace.package]
 edition = "2021"
