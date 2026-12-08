@@ -1,15 +1,15 @@
-//! Where results come from in this first version: built-in commands,
-//! settings pages, installed apps and a background scan of the home folder.
+//! Where the launcher's own results come from: built-in commands, settings
+//! pages, installed apps and recently opened files.
 //!
-//! The design's privileged indexer (NTFS MFT and USN journal on Windows,
-//! fanotify on Debian) replaces the home-folder scan in a later milestone;
-//! it will feed the same `Item`s into the same index.
+//! Files on the drives come from the indexer service (see `files`). When it
+//! is not running, a background scan of the home folder stands in for it.
 
 use std::collections::VecDeque;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::Sender;
 
+use pixie_core::rank::Frecency;
 use pixie_core::{Item, ItemKind};
 
 /// Built-in system commands. Their names are matched like anything else,
@@ -128,8 +128,38 @@ pub fn desktop_entry_name(text: &str) -> Option<String> {
     name.filter(|n| !n.is_empty())
 }
 
-/// Folders that are never worth walking. The design ranks them low rather
-/// than skipping them; that comes with the real indexer.
+/// Files and folders opened before that still exist, so that an empty
+/// query lists them and they rank by use. Skips anything already in `known`.
+pub fn recent_files(f: &Frecency, known: &[Item]) -> Vec<Item> {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let mut out = Vec::new();
+    for key in f.top_keys(300, now) {
+        let p = Path::new(&key);
+        if !p.is_absolute() || known.iter().any(|i| i.target == p) {
+            continue;
+        }
+        let (Ok(md), Some(name)) = (fs::metadata(p), p.file_name()) else {
+            continue;
+        };
+        let location = p
+            .parent()
+            .map(|d| d.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let kind = if md.is_dir() {
+            ItemKind::Folder
+        } else {
+            ItemKind::File
+        };
+        out.push(Item::new(name.to_string_lossy(), location, p, kind));
+    }
+    out
+}
+
+/// Folders the home scan never walks. (The indexer keeps them but ranks
+/// them low.)
 const SKIP: &[&str] = &[
     "node_modules",
     "AppData",
