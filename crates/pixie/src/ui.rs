@@ -140,8 +140,8 @@ pub const DARK: Palette = Palette {
 
 pub const LIGHT: Palette = Palette {
     panel: rgba(0xf8f8fbf2),
-    panel_blurred: rgba(0xf9f9fc8c),
-    acrylic: (243, 243, 248, 80),
+    panel_blurred: rgba(0xf9f9fcb8),
+    acrylic: (243, 243, 248, 120),
     border: rgba(0x0000001f),
     text: rgba(0x1c1c26ff),
     dim: rgba(0x5d5d6eff),
