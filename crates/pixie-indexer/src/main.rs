@@ -193,6 +193,10 @@ pub fn start(sources: Vec<Source>) -> Result<Arc<Shared>, String> {
         }
     }
     let shared = Arc::new(Shared::new(ix, jobs.len()));
+    #[cfg(windows)]
+    if jobs.iter().any(|(_, s)| matches!(s, Source::Drive(_))) {
+        ntfs::store::spawn_saver(shared.clone());
+    }
     for (vol, src) in jobs {
         let shared = shared.clone();
         std::thread::Builder::new()

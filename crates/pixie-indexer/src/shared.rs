@@ -3,24 +3,47 @@
 
 use std::io::{Read, Write};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::RwLock;
+use std::sync::{Mutex, RwLock};
+use std::time::Instant;
 
+use pixie_index::index::Stamp;
 use pixie_index::proto::{read_frame, write_frame, Request, Response, Status, WireHit};
 use pixie_index::search::Options;
 use pixie_index::{EntryId, Index, Searcher};
+
+/// Where a drive's entries stand in its change journal, and when they were
+/// last saved.
+#[derive(Clone, Copy, Debug)]
+pub struct Position {
+    pub letter: char,
+    pub stamp: Stamp,
+    /// The journal position last saved to disk, and when.
+    pub saved: Option<(i64, Instant)>,
+}
 
 pub struct Shared {
     pub index: RwLock<Index>,
     /// Drives still being read for the first time.
     pub pending: AtomicUsize,
+    /// One slot per volume, filled once a drive is read and following its
+    /// journal. Changed only while the index write lock is held (or with
+    /// the index untouched), so under the read lock it agrees with the
+    /// index. Lock order: index, then this.
+    pub positions: Mutex<Vec<Option<Position>>>,
 }
 
 impl Shared {
     pub fn new(index: Index, pending: usize) -> Self {
+        let volumes = index.volume_names().len();
         Shared {
             index: RwLock::new(index),
             pending: AtomicUsize::new(pending),
+            positions: Mutex::new(vec![None; volumes]),
         }
+    }
+
+    pub fn positions(&self) -> std::sync::MutexGuard<'_, Vec<Option<Position>>> {
+        self.positions.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     pub fn ready(&self) -> bool {

@@ -96,8 +96,10 @@ fn run_service() -> windows_service::Result<()> {
         ServiceControlAccept::STOP | ServiceControlAccept::SHUTDOWN,
     ))?;
     log!("service started");
+    let mut running = None;
     match crate::parse_sources(&[]).and_then(crate::start) {
         Ok(shared) => {
+            running = Some(shared.clone());
             std::thread::spawn(move || {
                 if let Err(e) = crate::server::serve(shared) {
                     log!("{e}");
@@ -112,6 +114,15 @@ fn run_service() -> windows_service::Result<()> {
     }
     let _ = rx.recv();
     log!("service stopping");
+    if let Some(shared) = running {
+        // Saving takes a second or two; tell Windows to wait for it.
+        let _ = handle.set_service_status(ServiceStatus {
+            checkpoint: 1,
+            wait_hint: Duration::from_secs(20),
+            ..status(ServiceState::StopPending, ServiceControlAccept::empty())
+        });
+        crate::ntfs::store::save_due(&shared, true);
+    }
     // Drive readers wait inside the kernel for changes; the process ends
     // when this returns, which ends them.
     handle.set_service_status(status(ServiceState::Stopped, ServiceControlAccept::empty()))
@@ -252,6 +263,7 @@ pub fn uninstall() -> Result<(), String> {
         std::thread::sleep(Duration::from_millis(250));
     }
     let _ = std::fs::remove_dir(program_dir());
+    crate::ntfs::store::remove_all();
     println!("Removed \"{DISPLAY}\".");
     Ok(())
 }

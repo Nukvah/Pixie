@@ -2,13 +2,14 @@
 //! journal so the index stays current without rescanning.
 
 pub mod pipe;
+pub mod store;
 
 use std::ffi::c_void;
 use std::io::{self, Error, ErrorKind};
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
-use pixie_index::index::{now_secs, Attrs, Batch, RECENT_DAYS};
+use pixie_index::index::{now_secs, Attrs, Batch, Stamp, RECENT_DAYS};
 use windows_sys::Win32::Foundation::{
     CloseHandle, GetLastError, ERROR_ACCESS_DENIED, ERROR_HANDLE_EOF, ERROR_JOURNAL_NOT_ACTIVE,
     GENERIC_READ, HANDLE, INVALID_HANDLE_VALUE,
@@ -26,7 +27,7 @@ use windows_sys::Win32::System::IO::DeviceIoControl;
 
 use crate::bench::thousands;
 use crate::log;
-use crate::shared::Shared;
+use crate::shared::{Position, Shared};
 use crate::usn::{apply, parse_records, REASON_WORKED_ON};
 
 const DRIVE_FIXED: u32 = 3;
@@ -308,6 +309,95 @@ fn read_and_follow(shared: &Shared, vol: u8, letter: char, first: &mut bool) -> 
     // Note the journal position before reading the table, so changes made
     // while reading are replayed afterwards.
     let j = v.journal()?;
+    let restored = if *first {
+        restore(shared, vol, &v, &j)
+    } else {
+        None
+    };
+    let usn = match restored {
+        Some(usn) => {
+            shared.pending.fetch_sub(1, Ordering::AcqRel);
+            *first = false;
+            usn
+        }
+        None => read_whole(shared, vol, &v, &j, first)?,
+    };
+    follow(shared, vol, &v, &j, usn)
+}
+
+/// Loads the drive's saved index and replays the journal from where it was
+/// saved up to now. Returns the USN to follow on from, or `None` when the
+/// drive must be read whole: no saved index, or its changes are no longer
+/// all in the journal (the journal was deleted, reset or wrapped around).
+fn restore(shared: &Shared, vol: u8, v: &Volume, j: &Journal) -> Option<i64> {
+    let letter = v.letter;
+    let t = Instant::now();
+    let (stamp, batch) = store::load(letter)?;
+    if stamp.id != j.id || stamp.position < j.first_usn || stamp.position > j.next_usn {
+        log!(
+            "{letter}: the saved index is out of date (the change journal was reset or has moved past it); reading the drive"
+        );
+        return None;
+    }
+    let n = batch.len();
+    shared.write().load(vol, batch);
+    let loaded = t.elapsed();
+    let t = Instant::now();
+    let mut usn = stamp.position;
+    let mut out = vec![0u64; 1 << 16]; // 512 KiB
+    let mut records = Vec::new();
+    let mut caught_up = 0usize;
+    while usn < j.next_usn {
+        records.clear();
+        match v.read_journal(j, usn, &mut out, |r| records.push(r)) {
+            Ok(next) if next > usn => usn = next,
+            Ok(_) => break,
+            Err(e) => {
+                log!(
+                    "{letter}: catching up from the change journal failed ({e}); reading the drive"
+                );
+                shared.write().clear_volume(vol);
+                return None;
+            }
+        }
+        caught_up += records.len();
+        let mut ix = shared.write();
+        for r in &records {
+            apply(&mut ix, vol, r);
+        }
+    }
+    {
+        let _ix = shared.write();
+        shared.positions()[vol as usize] = Some(Position {
+            letter,
+            stamp: Stamp {
+                id: j.id,
+                position: usn,
+            },
+            // The file on disk is still good to restart from.
+            saved: Some((stamp.position, Instant::now())),
+        });
+    }
+    log!(
+        "{letter}: {} names from the saved index in {:.1} s, {} changes caught up from the change journal in {:.1} s",
+        thousands(n as u64),
+        loaded.as_secs_f64(),
+        thousands(caught_up as u64),
+        t.elapsed().as_secs_f64()
+    );
+    Some(usn)
+}
+
+/// Reads the drive's whole file table, then when files were last worked
+/// on. Returns the USN to follow on from.
+fn read_whole(
+    shared: &Shared,
+    vol: u8,
+    v: &Volume,
+    j: &Journal,
+    first: &mut bool,
+) -> io::Result<i64> {
+    let letter = v.letter;
     let t = Instant::now();
     let mut batch = Batch::default();
     v.read_mft(&mut batch)?;
@@ -320,6 +410,8 @@ fn read_and_follow(shared: &Shared, vol: u8, letter: char, first: &mut bool) -> 
             ix.clear_volume(vol);
         }
         ix.load(vol, batch);
+        // Not worth saving until the change times below are in.
+        shared.positions()[vol as usize] = None;
     }
     log!(
         "{letter}: {} names, read in {:.1} s, indexed in {:.1} s",
@@ -336,30 +428,46 @@ fn read_and_follow(shared: &Shared, vol: u8, letter: char, first: &mut bool) -> 
     // already run meanwhile; this only adds a time to some entries.
     let t = Instant::now();
     let mut recent = Vec::new();
-    let found = v.read_history(&j, &mut recent);
+    let found = v.read_history(j, &mut recent);
     {
         let mut ix = shared.write();
         for (frn, secs) in recent {
             ix.touch(vol, frn, secs);
         }
+        shared.positions()[vol as usize] = Some(Position {
+            letter,
+            stamp: Stamp {
+                id: j.id,
+                position: j.next_usn,
+            },
+            saved: None,
+        });
     }
     log!(
         "{letter}: {} recent changes read from the change journal in {:.1} s",
         thousands(found as u64),
         t.elapsed().as_secs_f64()
     );
+    Ok(j.next_usn)
+}
 
-    let mut usn = j.next_usn;
+/// Follows the change journal from `usn` for as long as the process runs.
+fn follow(shared: &Shared, vol: u8, v: &Volume, j: &Journal, mut usn: i64) -> io::Result<()> {
     let mut last_prune = Instant::now();
     let mut out = vec![0u64; 1 << 13]; // 64 KiB
     let mut records = Vec::new();
     loop {
         records.clear();
-        usn = v.read_journal(&j, usn, &mut out, |r| records.push(r))?;
+        usn = v.read_journal(j, usn, &mut out, |r| records.push(r))?;
+        let mut ix = shared.write();
+        // Under the write lock, so a save sees the position and the
+        // entries agree.
+        if let Some(p) = shared.positions()[vol as usize].as_mut() {
+            p.stamp.position = usn;
+        }
         if records.is_empty() {
             continue;
         }
-        let mut ix = shared.write();
         for r in &records {
             apply(&mut ix, vol, r);
         }

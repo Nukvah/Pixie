@@ -22,6 +22,9 @@ use std::sync::{Arc, Mutex};
 
 use crate::fold::{char_mask, fold_char, needs_folded_copy};
 
+mod snapshot;
+pub use snapshot::{read_volume, Stamp};
+
 pub type EntryId = u32;
 pub const NONE: EntryId = u32::MAX;
 pub const SEP: char = std::path::MAIN_SEPARATOR;
