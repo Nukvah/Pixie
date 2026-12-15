@@ -1,0 +1,72 @@
+# The Windows installer.
+# Runs by hand (Actions > Packages > Run workflow), on pull requests that touch packaging, and on
+# a pushed version tag (v1.0.0), which also drafts a GitHub release with the installer and the
+# update manifest. Publishing that draft is what makes the update reach users: Pixie only sees
+# published releases.
+name: Packages
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - "packaging/**"
+      - ".github/workflows/package.yml"
+      - "Cargo.toml"
+  push:
+    tags: ["v*"]
+
+jobs:
+  windows:
+    name: Windows installer
+    runs-on: windows-2025
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-about@0.9.3
+      - name: NSIS
+        shell: pwsh
+        run: |
+          if (-not (Test-Path "${env:ProgramFiles(x86)}\NSIS\makensis.exe")) { choco install nsis -y --no-progress }
+      - name: Build the installer
+        shell: pwsh
+        run: packaging/build.ps1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-installer
+          path: target/package/Pixie-*-setup-x64.exe
+
+  release:
+    name: Draft release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: windows
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-installer
+          path: dist
+      # latest.json + signature: what Pixie's update check reads (crates/pixie/src/update.rs).
+      # The key is the repository secret UPDATE_SIGNING_KEY (packaging/README.md).
+      - name: Update manifest
+        env:
+          UPDATE_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
+        run: |
+          test -n "$UPDATE_SIGNING_KEY" || { echo "::error::secret UPDATE_SIGNING_KEY is not set"; exit 1; }
+          umask 077
+          printf '%s\n' "$UPDATE_SIGNING_KEY" > "$RUNNER_TEMP/update-key.pem"
+          python3 packaging/update/latest.py "${GITHUB_REF_NAME#v}" dist "$RUNNER_TEMP/update-key.pem"
+          rm "$RUNNER_TEMP/update-key.pem"
+          cat dist/latest.json
+      - name: Draft a release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --draft \
+            --title "Pixie ${GITHUB_REF_NAME#v}" --generate-notes \
+            dist/Pixie-*-setup-x64.exe dist/latest.json dist/latest.json.sig

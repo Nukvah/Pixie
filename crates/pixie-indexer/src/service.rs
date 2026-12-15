@@ -27,7 +27,10 @@ const ABOUT: &str =
     "Keeps the names of the files on this computer's drives ready for Pixie's search.";
 
 fn program_dir() -> PathBuf {
-    std::env::var_os("ProgramFiles")
+    // ProgramW6432 is the 64-bit folder also when the installer (a 32-bit
+    // program) starts this one.
+    std::env::var_os("ProgramW6432")
+        .or_else(|| std::env::var_os("ProgramFiles"))
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(r"C:\Program Files"))
         .join("Pixie")
