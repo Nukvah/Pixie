@@ -9,8 +9,10 @@
 //!                                    (Windows, as Administrator; default: every fixed NTFS drive)
 //!   pixie-indexer run --dir PATH     index one folder with a plain walk, no live updates (any OS)
 //!   pixie-indexer status             ask the running indexer how it is doing
-//!   pixie-indexer query TEXT         search through the running indexer, as the launcher does
-//!   pixie-indexer bench [C: | --dir PATH | --synthetic N] [--queries "a b;c"] [--rounds N] [--show]
+//!   pixie-indexer query [--recent] TEXT
+//!                                    search through the running indexer, as the launcher does
+//!                                    (--recent: favour files changed lately)
+//!   pixie-indexer bench [C: | --dir PATH | --synthetic N] [--queries "a b;c"] [--rounds N] [--show] [--recent]
 //!                                    time search per keystroke without starting a server
 
 mod bench;
@@ -126,6 +128,7 @@ fn parse_bench(args: &[String]) -> Result<bench::BenchArgs, String> {
         queries: bench::default_queries(),
         rounds: 3,
         show: false,
+        recent: false,
     };
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -150,6 +153,7 @@ fn parse_bench(args: &[String]) -> Result<bench::BenchArgs, String> {
                     .max(1)
             }
             "--show" => b.show = true,
+            "--recent" => b.recent = true,
             d => match drive_arg(d) {
                 Some(c) => b.source = Source::Drive(c),
                 None => return Err(format!("unknown argument: {d} (try --help)")),
@@ -254,11 +258,14 @@ fn status() -> Result<(), String> {
 
 fn query(args: &[String]) -> Result<(), String> {
     let mut ext = None;
+    let mut recent = false;
     let mut words = Vec::new();
     let mut it = args.iter();
     while let Some(a) = it.next() {
         if a == "--ext" {
             ext = it.next().cloned();
+        } else if a == "--recent" {
+            recent = true;
         } else {
             words.push(a.as_str());
         }
@@ -269,6 +276,7 @@ fn query(args: &[String]) -> Result<(), String> {
         limit: 20,
         query: words.join(" "),
         ext,
+        recent,
     };
     // The first search warms up the connection; time the second.
     c.request(&req).map_err(|e| e.to_string())?;

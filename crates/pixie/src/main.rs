@@ -233,7 +233,7 @@ fn boot(
     index.set_frecency(frecency);
     let remote = {
         let tx = tx.clone();
-        files::Remote::start(move |answer| {
+        files::Remote::start(cfg.recent_files, move |answer| {
             let _ = tx.unbounded_send(Outside::Files(answer));
         })
     };

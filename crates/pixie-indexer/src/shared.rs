@@ -88,6 +88,7 @@ pub fn serve_client<S: Read + Write>(
                 limit,
                 query,
                 ext,
+                recent,
             }) => {
                 let ix = shared.read();
                 if hidden_epoch != ix.epoch() {
@@ -102,6 +103,7 @@ pub fn serve_client<S: Read + Write>(
                     limit: limit as usize,
                     ext,
                     hidden: hidden.clone(),
+                    recent: recent.then(pixie_index::index::now_secs),
                 };
                 let (hits, _) = searcher.search(&ix, &query, &opts);
                 let to_u16 = |v: Vec<u32>| {
@@ -201,6 +203,7 @@ mod tests {
             limit: 10,
             query: "starfall".into(),
             ext: None,
+            recent: true,
         };
         let resps = talk(&s, &[Request::Status, search], Some(r"C:\Users\Mirelle"));
         assert_eq!(resps.len(), 3, "status, results, and an error for garbage");
@@ -235,6 +238,7 @@ mod tests {
             limit: 10,
             query: "starfall".into(),
             ext: None,
+            recent: true,
         };
         let resps = talk(&s, &[search], None);
         let Response::Results { hits, .. } = &resps[0] else {

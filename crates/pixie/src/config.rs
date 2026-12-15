@@ -7,6 +7,8 @@
 //! # Without the indexer service: how many files and folders the
 //! # home-folder scan keeps at most
 //! scan_limit = 400000
+//! # Put files changed in the last weeks first (on or off)
+//! recent_files = on
 //! ```
 
 use std::path::PathBuf;
@@ -14,6 +16,8 @@ use std::path::PathBuf;
 pub struct Config {
     pub hotkey: String,
     pub scan_limit: usize,
+    /// Ask the indexer to favour files changed lately.
+    pub recent_files: bool,
 }
 
 impl Default for Config {
@@ -23,6 +27,7 @@ impl Default for Config {
         Config {
             hotkey: "Alt+Space".into(),
             scan_limit: 400_000,
+            recent_files: true,
         }
     }
 }
@@ -88,6 +93,11 @@ pub fn parse(text: &str) -> Config {
                     c.scan_limit = n;
                 }
             }
+            ("recent_files", v) => match v.to_ascii_lowercase().as_str() {
+                "on" | "true" | "yes" | "1" => c.recent_files = true,
+                "off" | "false" | "no" | "0" => c.recent_files = false,
+                _ => {}
+            },
             _ => {}
         }
     }
@@ -106,6 +116,9 @@ mod tests {
         let d = parse("hotkey =\nscan_limit = lots");
         assert_eq!(d.hotkey, "Alt+Space");
         assert_eq!(d.scan_limit, 400_000);
+        assert!(d.recent_files, "on unless turned off");
+        assert!(!parse("recent_files = Off").recent_files);
+        assert!(parse("recent_files = maybe").recent_files);
     }
 
     #[test]

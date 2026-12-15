@@ -9,8 +9,10 @@ use pixie_index::index::{Attrs, Batch};
 pub const WALK_ROOT: u64 = 0;
 
 /// Walks `root` with the standard library, one folder at a time.
-/// Unreadable folders are skipped. Symlinks are not followed.
+/// Unreadable folders are skipped. Symlinks are not followed. Files
+/// modified in the last weeks are noted as recent.
 pub fn walk(root: &Path, b: &mut Batch) {
+    let now = pixie_index::index::now_secs();
     let mut next_key = 1u64;
     let mut stack = vec![(root.to_path_buf(), WALK_ROOT)];
     while let Some((dir, key)) = stack.pop() {
@@ -23,12 +25,33 @@ pub fn walk(root: &Path, b: &mut Batch) {
             let name = name.to_string_lossy();
             let k = next_key;
             next_key += 1;
+            // On Windows this comes with the folder listing, at no cost.
+            let meta = if cfg!(windows) || !ft.is_dir() {
+                e.metadata().ok()
+            } else {
+                None
+            };
             let attrs = Attrs {
                 dir: ft.is_dir(),
                 hidden: name.starts_with('.'),
                 system: false,
             };
+            #[cfg(windows)]
+            let attrs = {
+                use std::os::windows::fs::MetadataExt;
+                let a = meta.as_ref().map_or(0, |m| m.file_attributes());
+                Attrs {
+                    hidden: attrs.hidden || a & 0x2 != 0,
+                    system: a & 0x4 != 0,
+                    ..attrs
+                }
+            };
             b.push(k, key, &name, attrs);
+            if !ft.is_dir() {
+                if let Some(m) = meta.and_then(|m| m.modified().ok()) {
+                    b.changed_at(pixie_index::index::unix_secs(m), now);
+                }
+            }
             if ft.is_dir() {
                 stack.push((e.path(), k));
             }

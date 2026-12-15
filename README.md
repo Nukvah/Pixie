@@ -91,7 +91,7 @@ Other commands (no administrator needed unless noted):
 | Command | Does |
 | --- | --- |
 | `pixie-indexer status` | Shows whether the indexer is ready, how many names it holds and its memory |
-| `pixie-indexer query dwnld rpt` | Searches through the running indexer, as the launcher does, and times it |
+| `pixie-indexer query dwnld rpt` | Searches through the running indexer, as the launcher does, and times it (`--recent` to favour recent files) |
 | `pixie-indexer run` | Runs the indexer in the terminal instead of as a service (administrator) |
 | `pixie-indexer bench C:` | Reads a drive and times search per keystroke, without starting a server (administrator) |
 | `pixie-indexer run --dir PATH` | Indexes one folder with a plain walk, on any OS (no live updates) |
@@ -114,6 +114,17 @@ only when names alone give fewer than 50 results, or when a word contains
 `\` or `/`: `proj\rep` means a folder matching `proj`, then a name
 matching `rep`.
 
+Files you changed lately come first among names that match about equally
+well (setting `recent_files`, on by default). The indexer reads when each
+file was last written, created or renamed from the drive's change journal,
+which usually reaches back days to weeks, and keeps those times for the
+last 30 days. A file changed in the last hour gets the most, one changed a
+few weeks ago a little; the folder holding it counts as changed too. It is
+not enough to lift a poorly matching name above a good one. Files in
+`Windows`, `Program Files`, `ProgramData`, `AppData`, hidden folders,
+caches and temp or build folders get nothing, since apps change those all
+day.
+
 ## Settings
 
 `config.txt` in `%APPDATA%\pixie` (Windows) or `~/.config/pixie` (Linux):
@@ -122,6 +133,8 @@ matching `rep`.
 hotkey = Alt+Space
 # Only used without the indexer service
 scan_limit = 400000
+# Put files you changed lately first (on or off)
+recent_files = on
 ```
 
 The hotkey takes names like `Ctrl+Space` or `Ctrl+Shift+K`. If another app
