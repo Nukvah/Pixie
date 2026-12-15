@@ -4,6 +4,7 @@
 
 use std::path::Path;
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use pixie_core::{Item, ItemKind};
 
@@ -11,6 +12,15 @@ use pixie_core::{Item, ItemKind};
 pub const REVEAL_LABEL: &str = "Reveal in Explorer";
 #[cfg(not(windows))]
 pub const REVEAL_LABEL: &str = "Show in folder";
+
+/// Set by the "Quit Pixie" command; the window checks it after running a
+/// result and leaves the event loop.
+static QUIT: AtomicBool = AtomicBool::new(false);
+
+/// True once "Quit Pixie" ran.
+pub fn quit_requested() -> bool {
+    QUIT.load(Ordering::Relaxed)
+}
 
 /// What the action panel (Tab) offers for a result.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -133,7 +143,7 @@ fn launch_desktop_file(path: &Path) -> Result<(), String> {
 
 fn run_command(name: &str) -> Result<(), String> {
     if name == "Quit Pixie" {
-        let _ = slint::quit_event_loop();
+        QUIT.store(true, Ordering::Relaxed);
         return Ok(());
     }
     #[cfg(windows)]

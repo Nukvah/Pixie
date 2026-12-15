@@ -17,6 +17,7 @@ pub struct Query {
     pub limit: u16,
 }
 
+#[derive(Clone, Debug)]
 pub enum Answer {
     Hits {
         gen: u32,
