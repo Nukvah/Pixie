@@ -689,6 +689,11 @@ fn footer(app: &App) -> Element<'_, Message> {
                 .push(hint("Tab", "Actions"));
         }
     }
+    // The cogwheel sits in the right corner, after Actions when shown.
+    if app.show_actions || !has_path {
+        hints = hints.push(space::horizontal());
+    }
+    hints = hints.push(settings_button());
     column![
         line(),
         container(hints)
@@ -701,5 +706,28 @@ fn footer(app: &App) -> Element<'_, Message> {
                 ..Default::default()
             }),
     ]
+    .into()
+}
+
+/// A cogwheel: eight teeth around a hub.
+const COG: &str = "M19.07 9.81 L21.41 10.09 L21.41 13.91 L19.07 14.19 L18.55 15.45 L20.00 17.30 L17.30 20.00 L15.45 18.55 L14.19 19.07 L13.91 21.41 L10.09 21.41 L9.81 19.07 L8.55 18.55 L6.70 20.00 L4.00 17.30 L5.45 15.45 L4.93 14.19 L2.59 13.91 L2.59 10.09 L4.93 9.81 L5.45 8.55 L4.00 6.70 L6.70 4.00 L8.55 5.45 L9.81 4.93 L10.09 2.59 L13.91 2.59 L14.19 4.93 L15.45 5.45 L17.30 4.00 L20.00 6.70 L18.55 8.55z M12 9a3 3 0 1 0 0 6a3 3 0 1 0 0-6z";
+
+/// The small cogwheel in the footer's right corner: opens Settings.
+fn settings_button<'a>() -> Element<'a, Message> {
+    let p = pal();
+    button(
+        container(icon(p.kinds[4].1, COG, 15.0, 1.8))
+            .width(24)
+            .height(24)
+            .center(24),
+    )
+    .padding(0)
+    .on_press(Message::OpenSettings)
+    .style(move |_, status| button::Style {
+        background: matches!(status, button::Status::Hovered | button::Status::Pressed)
+            .then_some(Background::Color(p.kbd_bg)),
+        border: border::rounded(6),
+        ..Default::default()
+    })
     .into()
 }
