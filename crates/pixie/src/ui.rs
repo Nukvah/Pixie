@@ -677,7 +677,11 @@ fn footer(app: &App) -> Element<'_, Message> {
         _ => "Open",
     };
     let mut hints = row![].spacing(18).align_y(iced::Center);
-    if app.show_actions {
+    if app.is_renaming() {
+        hints = hints
+            .push(hint("Enter", "Rename"))
+            .push(hint("Esc", "Cancel"));
+    } else if app.show_actions {
         hints = hints.push(hint("Esc", "Back"));
     } else {
         hints = hints.push(hint("Enter", open_verb));
@@ -690,7 +694,7 @@ fn footer(app: &App) -> Element<'_, Message> {
         }
     }
     // The cogwheel sits in the right corner, after Actions when shown.
-    if app.show_actions || !has_path {
+    if app.show_actions || app.is_renaming() || !has_path {
         hints = hints.push(space::horizontal());
     }
     hints = hints.push(settings_button());

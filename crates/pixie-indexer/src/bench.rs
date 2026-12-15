@@ -22,6 +22,10 @@ const DEFAULT_QUERIES: &[&str] = &[
     "mtg notes",
     "cfg json",
     "zq",
+    // One wrong letter each.
+    "raport",
+    "invocie pdf",
+    "screnshot",
 ];
 const GATE_MS: f64 = 16.0;
 
@@ -186,6 +190,13 @@ pub fn run(args: BenchArgs) -> Result<(), String> {
                     format!(", {} by folder path", thousands(t.path_survivors as u64))
                 } else {
                     String::new()
+                } + &if t.typo_survivors > 0 {
+                    format!(
+                        ", {} with a wrong letter",
+                        thousands(t.typo_survivors as u64)
+                    )
+                } else {
+                    String::new()
                 }
             );
             for h in hits.iter().take(if args.recent { 5 } else { 3 }) {
@@ -223,9 +234,10 @@ fn report(title: &str, ts: &[(String, Timing)]) {
         percentile(ts, 1.0)
     );
     println!(
-        "  median by stage: prefilter {:.1} ms, scoring {:.1} ms, folder paths {:.1} ms",
+        "  median by stage: prefilter {:.1} ms, scoring {:.1} ms, wrong letter {:.1} ms, folder paths {:.1} ms",
         med(&|t| ms(t.filter)),
         med(&|t| ms(t.score)),
+        med(&|t| ms(t.typo)),
         med(&|t| ms(t.path))
     );
     let mut worst: Vec<&(String, Timing)> = ts.iter().collect();
@@ -235,7 +247,7 @@ fn report(title: &str, ts: &[(String, Timing)]) {
     println!("  slowest keystrokes:");
     for (q, t) in worst.iter().take(4) {
         println!(
-            "    {:<18} {:>6.1} ms  ({} survivors{}{}; prefilter {:.1}, scoring {:.1}, paths {:.1})",
+            "    {:<18} {:>6.1} ms  ({} survivors{}{}; prefilter {:.1}, scoring {:.1}, wrong letter {:.1}, paths {:.1})",
             format!("{q:?}"),
             ms(t.total()),
             thousands(t.survivors as u64),
@@ -247,6 +259,7 @@ fn report(title: &str, ts: &[(String, Timing)]) {
             },
             ms(t.filter),
             ms(t.score),
+            ms(t.typo),
             ms(t.path)
         );
     }
