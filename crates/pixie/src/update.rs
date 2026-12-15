@@ -98,6 +98,7 @@ pub fn program_dir() -> PathBuf {
         .join("Pixie")
 }
 
+#[cfg(windows)]
 fn downloads_dir() -> PathBuf {
     dirs::data_local_dir()
         .unwrap_or_else(std::env::temp_dir)
