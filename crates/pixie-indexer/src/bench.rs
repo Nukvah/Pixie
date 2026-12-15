@@ -30,6 +30,8 @@ pub struct BenchArgs {
     pub queries: Vec<String>,
     pub rounds: usize,
     pub show: bool,
+    /// Favour recently changed files, as the launcher's option does.
+    pub recent: bool,
 }
 
 pub fn default_queries() -> Vec<String> {
@@ -55,6 +57,8 @@ pub fn run(args: BenchArgs) -> Result<(), String> {
     eprintln!("Reading names ({label})…");
     let start = Instant::now();
     let mut batch = Batch::default();
+    #[allow(unused_mut)]
+    let mut recent_from_journal: Vec<(u64, u32)> = Vec::new();
     match &args.source {
         #[cfg(windows)]
         Source::Drive(d) => {
@@ -62,6 +66,14 @@ pub fn run(args: BenchArgs) -> Result<(), String> {
                 crate::ntfs::Volume::open(*d).map_err(|e| format!("Could not open {d}: {e}"))?;
             vol.read_mft(&mut batch)
                 .map_err(|e| format!("Could not read the file table of {d}: {e}"))?;
+            if args.recent {
+                let j = vol.journal().map_err(|e| e.to_string())?;
+                let n = vol.read_history(&j, &mut recent_from_journal);
+                eprintln!(
+                    "{} recent changes in the change journal",
+                    thousands(n as u64)
+                );
+            }
         }
         #[cfg(not(windows))]
         Source::Drive(_) => {
@@ -80,12 +92,16 @@ pub fn run(args: BenchArgs) -> Result<(), String> {
     );
     let start = Instant::now();
     ix.load(vol, batch);
+    for (frn, t) in recent_from_journal {
+        ix.touch(vol, frn, t);
+    }
     let build_time = start.elapsed();
     let mem_after_build = sources::memory();
 
     let threads = rayon::current_num_threads();
     let opts = Options {
         limit: 50,
+        recent: args.recent.then(pixie_index::index::now_secs),
         ..Default::default()
     };
     let mut fresh = Searcher::new();
@@ -135,6 +151,13 @@ pub fn run(args: BenchArgs) -> Result<(), String> {
         None => println!("process:       unknown"),
     }
     println!("threads:       {threads}");
+    if args.recent {
+        println!(
+            "recent:        favoured ({} entries changed in the last {} days)",
+            thousands(ix.recent_count() as u64),
+            pixie_index::index::RECENT_DAYS
+        );
+    }
     println!(
         "keystrokes:    {} per mode ({} queries x {} rounds)",
         typing_t.len(),
@@ -165,12 +188,24 @@ pub fn run(args: BenchArgs) -> Result<(), String> {
                     String::new()
                 }
             );
-            for h in hits.iter().take(3) {
-                println!("    {:>4}  {}", h.score, ix.path(h.id));
+            for h in hits.iter().take(if args.recent { 5 } else { 3 }) {
+                let age = match (opts.recent, ix.changed_at(h.id)) {
+                    (Some(now), Some(t)) => format!("  (changed {})", ago(now.saturating_sub(t))),
+                    _ => String::new(),
+                };
+                println!("    {:>4}  {}{age}", h.score, ix.path(h.id));
             }
         }
     }
     Ok(())
+}
+
+fn ago(secs: u32) -> String {
+    match secs {
+        s if s < 3600 => format!("{} min ago", s / 60),
+        s if s < 86_400 => format!("{} h ago", s / 3600),
+        s => format!("{} days ago", s / 86_400),
+    }
 }
 
 fn report(title: &str, ts: &[(String, Timing)]) {

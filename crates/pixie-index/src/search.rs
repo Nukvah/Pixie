@@ -12,6 +12,10 @@
 //!    name match is weak when a word's letters are spread thin across it
 //!    (`dwnld` in `QdewWinNelHelperd.dll`); weak matches rank below good
 //!    ones and below folder-path matches, and don't count as good results.
+//! 5. Optionally, files and folders changed in the last weeks get a bonus
+//!    that fades with age (see [`recent_bonus`]): enough to put the report
+//!    you edited this morning above last year's copies of it, not enough to
+//!    lift a poor match over a good one.
 //!
 //! Scores use the same scale as the launcher's own ranking (pixie-core), so
 //! the launcher can merge file results with apps and commands directly.
@@ -61,6 +65,9 @@ pub struct Options {
     pub ext: Option<String>,
     /// Folders whose contents are never returned (other users' profiles).
     pub hidden: Vec<EntryId>,
+    /// Favour recently changed entries; the time is "now" in seconds since
+    /// 1970.
+    pub recent: Option<u32>,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -172,7 +179,10 @@ impl Searcher {
         let shortlist;
         let to_score: &[EntryId] = if survivors.len() > PRE_RANK_LIMIT {
             t.pre_ranked = true;
-            shortlist = pre_rank(&survivors, |i| cheap_name_score(idx, i, &tokens));
+            shortlist = pre_rank(&survivors, |i| {
+                // Recent files must make the shortlist to be favoured at all.
+                cheap_name_score(idx, i, &tokens) + 5 * recent_points(idx, i, opts.recent) as i32
+            });
             &shortlist
         } else {
             &survivors
@@ -185,10 +195,10 @@ impl Searcher {
                     let mut heap = Heap::with_capacity(limit + 1);
                     let mut good = 0;
                     for &i in chunk {
-                        let Some((penalty, visible)) = placement(idx, i, &opts.hidden) else {
+                        let Some(place) = placement(idx, i, &opts.hidden) else {
                             continue;
                         };
-                        if !visible {
+                        if !place.visible {
                             continue;
                         }
                         let Some((raw, weak)) =
@@ -204,7 +214,8 @@ impl Searcher {
                             good += 1;
                             raw
                         };
-                        push_top(&mut heap, limit, final_score(idx, i, raw, penalty), i);
+                        let s = final_score(idx, i, raw, &place, opts.recent);
+                        push_top(&mut heap, limit, s, i);
                     }
                     (heap, good)
                 },
@@ -245,15 +256,19 @@ impl Searcher {
                     |(m, buf, full), chunk| {
                         let mut heap = Heap::with_capacity(limit + 1);
                         for &i in chunk {
-                            let Some((penalty, true)) = placement(idx, i, &opts.hidden) else {
+                            let Some(place) = placement(idx, i, &opts.hidden) else {
                                 continue;
                             };
+                            if !place.visible {
+                                continue;
+                            }
                             full.clear();
                             full.push_str(&idx.path(i));
                             let Some(raw) = pattern.score(Utf32Str::new(full, buf), m) else {
                                 continue;
                             };
-                            push_top(&mut heap, limit, final_score(idx, i, raw, penalty), i);
+                            let s = final_score(idx, i, raw, &place, opts.recent);
+                            push_top(&mut heap, limit, s, i);
                         }
                         heap
                     },
@@ -340,14 +355,43 @@ fn highlight(
         .collect()
 }
 
-/// Depth and hidden-folder penalty, and whether the entry may be shown at
-/// all, from one walk up its folders. `None` for entries with no volume.
-fn placement(idx: &Index, i: EntryId, hidden: &[EntryId]) -> Option<(u32, bool)> {
+/// Top-level folders whose files change all day without anyone working on
+/// them (updates, logs, app data).
+const SYSTEM_TOP: &[&str] = &[
+    "windows",
+    "program files",
+    "program files (x86)",
+    "programdata",
+];
+/// The same, anywhere on the path. AppData is often not even hidden.
+const APP_DATA: &str = "appdata";
+
+struct Placement {
+    /// Depth and hidden-folder penalty.
+    penalty: u32,
+    /// May be shown at all.
+    visible: bool,
+    /// Could be a file a person works on: not hidden, not in a cache, temp
+    /// or build folder, not in the system's own folders. Only these get
+    /// the recency bonus, or app caches and logs would take it.
+    user: bool,
+}
+
+/// Where an entry sits, from one walk up its folders. `None` for entries
+/// with no volume.
+fn placement(idx: &Index, i: EntryId, hidden: &[EntryId]) -> Option<Placement> {
     let mut low = idx.flags(i) & (flag::HIDDEN | flag::SYSTEM) != 0 || idx.name(i).starts_with('.');
     let mut depth = 0u32;
     let mut visible = true;
+    // The folder at the top of the drive this entry is under.
+    let mut top = i;
+    let mut app_data = false;
     let mut p = idx.parent(i);
     while p != NONE && depth < 512 {
+        if idx.parent(p) != NONE {
+            top = p;
+            app_data |= idx.name(p).eq_ignore_ascii_case(APP_DATA);
+        }
         if hidden.contains(&p) {
             visible = false;
         }
@@ -364,12 +408,45 @@ fn placement(idx: &Index, i: EntryId, hidden: &[EntryId]) -> Option<(u32, bool)>
     // pixie-core counts separators in the parent path: one fewer than the
     // number of folders above the entry, roots included.
     let seps = depth.saturating_sub(1);
-    Some(((seps * 2).min(24) + low as u32 * LOW_PENALTY, visible))
+    let system = SYSTEM_TOP
+        .iter()
+        .any(|t| idx.name(top).eq_ignore_ascii_case(t));
+    Some(Placement {
+        penalty: (seps * 2).min(24) + low as u32 * LOW_PENALTY,
+        visible,
+        user: !low && !system && !app_data,
+    })
 }
 
-fn final_score(idx: &Index, i: EntryId, raw: u32, penalty: u32) -> u32 {
-    let boost = if idx.is_dir(i) { FOLDER_BOOST } else { 0 };
-    raw + boost - penalty.min(raw + boost)
+fn final_score(idx: &Index, i: EntryId, raw: u32, place: &Placement, now: Option<u32>) -> u32 {
+    let now = now.filter(|_| place.user);
+    let boost = if idx.is_dir(i) { FOLDER_BOOST } else { 0 } + recent_points(idx, i, now);
+    raw + boost - place.penalty.min(raw + boost)
+}
+
+fn recent_points(idx: &Index, i: EntryId, now: Option<u32>) -> u32 {
+    match (now, idx.changed_at(i)) {
+        (Some(now), Some(t)) => recent_bonus(now.saturating_sub(t)),
+        _ => 0,
+    }
+}
+
+/// Points for an entry changed `age` seconds ago. The top step is a little
+/// less than typing the start of a word is worth (30 to 60 points), so a
+/// fresh file wins between names that match about as well, and a weak
+/// match (-60) stays below a good one.
+pub fn recent_bonus(age: u32) -> u32 {
+    const HOUR: u32 = 3600;
+    const DAY: u32 = 24 * HOUR;
+    match age {
+        a if a < HOUR => 40,
+        a if a < DAY => 34,
+        a if a < 3 * DAY => 26,
+        a if a < 7 * DAY => 18,
+        a if a < 14 * DAY => 10,
+        a if a < 30 * DAY => 4,
+        _ => 0,
+    }
 }
 
 /// Typing the start of a name, or of a word in it, beats scattered letters.
@@ -851,5 +928,129 @@ mod tests {
         assert!(t.pre_ranked);
         assert_eq!(ix.name(hits[0].id), "a.txt");
         assert_eq!(hits.len(), 50);
+    }
+
+    #[test]
+    fn recently_changed_files_come_first_when_asked() {
+        let now = 2_000_000_000;
+        let mut ix = Index::new();
+        let v = ix.add_volume("C:", 5);
+        let mut b = Batch::default();
+        b.push(10, 5, "Moonforge", Attrs::DIR);
+        b.push(11, 10, "budget 2019.xlsx", Attrs::FILE);
+        b.changed_at(now - 25 * 86_400, now);
+        b.push(12, 10, "budget 2026.xlsx", Attrs::FILE);
+        b.push(13, 10, "old budget notes.txt", Attrs::FILE);
+        // A thin match edited a minute ago.
+        b.push(14, 10, "rebuild-ring-sheet.log", Attrs::FILE);
+        b.changed_at(now - 60, now);
+        ix.load(v, b);
+        let off = Searcher::new().search(&ix, "budget", &opts()).0;
+        assert_eq!(
+            names(&ix, &off)[0],
+            "budget 2019.xlsx",
+            "ties go to the lower id"
+        );
+        // Edited this morning: now first.
+        ix.touch(v, 12, now - 3 * 3600);
+        let on = Options {
+            recent: Some(now),
+            ..opts()
+        };
+        let n = names(&ix, &Searcher::new().search(&ix, "budget", &on).0);
+        assert_eq!(n[..2], ["budget 2026.xlsx", "budget 2019.xlsx"], "{n:?}");
+        // Recency does not lift a scattered match over real ones.
+        assert_eq!(n.last().unwrap(), "rebuild-ring-sheet.log", "{n:?}");
+        // The folder it sits in counts as recent too.
+        let n = names(&ix, &Searcher::new().search(&ix, "moon", &on).0);
+        assert_eq!(n[0], "Moonforge");
+        assert!(ix
+            .changed_at(ix.find_path("C:/Moonforge").unwrap())
+            .is_some());
+        // Off by default.
+        let n = names(&ix, &Searcher::new().search(&ix, "budget", &opts()).0);
+        assert_eq!(n[0], "budget 2019.xlsx");
+    }
+
+    #[test]
+    fn caches_and_system_folders_get_no_recency() {
+        let now = 2_000_000_000;
+        let mut ix = Index::new();
+        let v = ix.add_volume("C:", 5);
+        let mut b = Batch::default();
+        b.push(10, 5, "Windows", Attrs::DIR);
+        b.push(11, 10, "Logs", Attrs::DIR);
+        b.push(12, 11, "Lumen.log", Attrs::FILE);
+        b.changed_at(now - 60, now);
+        b.push(13, 5, "Users", Attrs::DIR);
+        b.push(14, 13, "Mirelle", Attrs::DIR);
+        b.push(15, 14, "cache", Attrs::DIR);
+        b.push(16, 15, "Lumen.dat", Attrs::FILE);
+        b.changed_at(now - 60, now);
+        b.push(19, 14, "AppData", Attrs::DIR);
+        b.push(20, 19, "Lumen.json", Attrs::FILE);
+        b.changed_at(now - 60, now);
+        b.push(17, 14, "Lumen.txt", Attrs::FILE);
+        b.push(18, 14, "Lumen.md", Attrs::FILE);
+        b.changed_at(now - 5 * 86_400, now);
+        ix.load(v, b);
+        let on = Options {
+            recent: Some(now),
+            ..opts()
+        };
+        let (hits, _) = Searcher::new().search(&ix, "lumen", &on);
+        let (off, _) = Searcher::new().search(&ix, "lumen", &opts());
+        let score =
+            |hits: &[FileHit], n: &str| hits.iter().find(|h| ix.name(h.id) == n).unwrap().score;
+        assert_eq!(score(&hits, "Lumen.log"), score(&off, "Lumen.log"));
+        assert_eq!(score(&hits, "Lumen.dat"), score(&off, "Lumen.dat"));
+        assert_eq!(score(&hits, "Lumen.json"), score(&off, "Lumen.json"));
+        assert_eq!(
+            score(&hits, "Lumen.md"),
+            score(&off, "Lumen.md") + recent_bonus(5 * 86_400)
+        );
+        assert_eq!(names(&ix, &hits)[0], "Lumen.md");
+    }
+
+    #[test]
+    fn recent_files_survive_the_pre_rank() {
+        let now = 2_000_000_000;
+        let mut ix = Index::new();
+        let v = ix.add_volume("C:", 5);
+        let mut b = Batch::default();
+        for k in 0..30_000u64 {
+            b.push(10 + k, 5, &format!("lumen archive {k}.dat"), Attrs::FILE);
+        }
+        b.push(9, 5, "Cobalt lumen sketch.png", Attrs::FILE);
+        b.changed_at(now - 600, now);
+        ix.load(v, b);
+        let on = Options {
+            recent: Some(now),
+            ..opts()
+        };
+        let (hits, t) = Searcher::new().search(&ix, "lu", &on);
+        assert!(t.pre_ranked);
+        assert!(
+            names(&ix, &hits).contains(&"Cobalt lumen sketch.png".to_string()),
+            "a fresh file was cut before scoring"
+        );
+    }
+
+    #[test]
+    fn recent_bonus_fades() {
+        let b: Vec<u32> = [
+            0,
+            7200,
+            86_400 * 2,
+            86_400 * 5,
+            86_400 * 10,
+            86_400 * 20,
+            86_400 * 31,
+        ]
+        .iter()
+        .map(|&a| recent_bonus(a))
+        .collect();
+        assert!(b.windows(2).all(|w| w[0] > w[1]), "{b:?}");
+        assert_eq!(b.last(), Some(&0));
     }
 }

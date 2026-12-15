@@ -26,6 +26,10 @@ pub enum Request {
         query: String,
         /// Only files with this extension.
         ext: Option<String>,
+        /// Favour files changed recently. Sent as a trailing flags byte, and
+        /// only when set, so a launcher with it off still talks to an older
+        /// indexer.
+        recent: bool,
     },
     Status,
 }
@@ -67,6 +71,8 @@ const T_STATUS: u8 = 2;
 const T_RESULTS: u8 = 0x81;
 const T_STATUS_REPLY: u8 = 0x82;
 const T_ERROR: u8 = 0xEE;
+/// Bits of a search's trailing flags byte.
+const F_RECENT: u8 = 1;
 
 fn bad(msg: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, msg.to_string())
@@ -174,12 +180,16 @@ impl Request {
                 limit,
                 query,
                 ext,
+                recent,
             } => {
                 let mut o = header(T_SEARCH);
                 o.u32(*gen);
                 o.u16(*limit);
                 o.str(query);
                 o.str(ext.as_deref().unwrap_or(""));
+                if *recent {
+                    o.u8(F_RECENT);
+                }
                 o.0
             }
             Request::Status => header(T_STATUS).0,
@@ -194,11 +204,13 @@ impl Request {
                 let limit = r.u16()?.min(MAX_LIMIT);
                 let query = r.str()?;
                 let ext = Some(r.str()?).filter(|e| !e.is_empty());
+                let flags = if r.0.is_empty() { 0 } else { r.u8()? };
                 Request::Search {
                     gen,
                     limit,
                     query,
                     ext,
+                    recent: flags & F_RECENT != 0,
                 }
             }
             T_STATUS => Request::Status,
@@ -360,12 +372,14 @@ mod tests {
                 limit: 50,
                 query: "dwnld rpt".into(),
                 ext: Some("pdf".into()),
+                recent: true,
             },
             Request::Search {
                 gen: 4,
                 limit: 8,
                 query: "".into(),
                 ext: None,
+                recent: false,
             },
             Request::Status,
         ];
@@ -416,6 +430,7 @@ mod tests {
                 limit: 9,
                 query: "cobalt".into(),
                 ext: None,
+                recent: true,
             }
             .encode(),
         ];

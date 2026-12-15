@@ -73,6 +73,7 @@ mod tests {
                 limit: 10,
                 query: "lmn".into(),
                 ext: None,
+                recent: false,
             })
             .unwrap();
         let Response::Results { gen, hits, .. } = resp else {

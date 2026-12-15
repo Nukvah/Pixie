@@ -13,6 +13,9 @@ pub struct Record {
     pub parent_frn: u64,
     pub reason: u32,
     pub attributes: u32,
+    /// When the change happened, in seconds since 1970. In the file-table
+    /// enumeration this is 0: only journal records carry a time.
+    pub time: u32,
     pub name: String,
 }
 
@@ -24,6 +27,21 @@ pub const ROOT_RECORD: u64 = 5;
 pub const REASON_FILE_DELETE: u32 = 0x0000_0200;
 pub const REASON_RENAME_OLD_NAME: u32 = 0x0000_1000;
 pub const REASON_RENAME_NEW_NAME: u32 = 0x0000_2000;
+/// Changes that mean someone worked on the file: its data was written,
+/// or it was created or renamed. Attribute, security and "closed"
+/// records are left out; they come from scanners and indexers as much as
+/// from people.
+pub const REASON_WORKED_ON: u32 = 0x0000_0001 // data overwrite
+    | 0x0000_0002 // data extend
+    | 0x0000_0004 // data truncation
+    | 0x0000_0100 // file create
+    | REASON_RENAME_NEW_NAME;
+
+/// A Windows FILETIME (100 ns steps since 1601) as seconds since 1970.
+pub fn filetime_to_unix(ft: i64) -> u32 {
+    const SECS_1601_TO_1970: i64 = 11_644_473_600;
+    (ft / 10_000_000 - SECS_1601_TO_1970).clamp(0, u32::MAX as i64) as u32
+}
 
 /// Parses the records in one output buffer (after its leading 8-byte
 /// "next file reference" or "next USN" field). Stops at the first record
@@ -57,6 +75,7 @@ pub fn parse_records(mut buf: &[u8], mut out: impl FnMut(Record)) {
                     parent_frn: u64_at(rec, 16),
                     reason: u32_at(rec, 40),
                     attributes: u32_at(rec, 52),
+                    time: filetime_to_unix(u64_at(rec, 32) as i64),
                     name: String::from_utf16_lossy(&units),
                 });
             }
@@ -65,7 +84,8 @@ pub fn parse_records(mut buf: &[u8], mut out: impl FnMut(Record)) {
     }
 }
 
-/// Applies one change-journal record. Returns true if the index changed.
+/// Applies one change-journal record. Returns true if a name, folder or
+/// attribute in the index changed (a new change time alone does not count).
 pub fn apply(ix: &mut Index, vol: u8, r: &Record) -> bool {
     if r.reason & REASON_FILE_DELETE != 0 {
         return ix.remove(vol, r.frn).is_some();
@@ -76,18 +96,35 @@ pub fn apply(ix: &mut Index, vol: u8, r: &Record) -> bool {
     }
     // Anything else (create, new name, data or attribute change) carries
     // the current name and folder: make the index agree with it.
-    ix.upsert(
-        vol,
-        r.frn,
-        r.parent_frn,
-        &r.name,
-        Attrs::from_windows(r.attributes),
-    )
-    .is_some()
+    let changed = ix
+        .upsert(
+            vol,
+            r.frn,
+            r.parent_frn,
+            &r.name,
+            Attrs::from_windows(r.attributes),
+        )
+        .is_some();
+    if r.reason & REASON_WORKED_ON != 0 {
+        ix.touch(vol, r.frn, r.time);
+    }
+    changed
 }
 
 #[cfg(test)]
 pub fn record_bytes(frn: u64, parent: u64, reason: u32, attrs: u32, name: &str) -> Vec<u8> {
+    record_bytes_at(frn, parent, reason, attrs, name, 0)
+}
+
+#[cfg(test)]
+pub fn record_bytes_at(
+    frn: u64,
+    parent: u64,
+    reason: u32,
+    attrs: u32,
+    name: &str,
+    filetime: i64,
+) -> Vec<u8> {
     let units: Vec<u8> = name.encode_utf16().flat_map(u16::to_le_bytes).collect();
     let len = (60 + units.len()).next_multiple_of(8);
     let mut r = vec![0u8; len];
@@ -95,6 +132,7 @@ pub fn record_bytes(frn: u64, parent: u64, reason: u32, attrs: u32, name: &str) 
     r[4..6].copy_from_slice(&2u16.to_le_bytes());
     r[8..16].copy_from_slice(&frn.to_le_bytes());
     r[16..24].copy_from_slice(&parent.to_le_bytes());
+    r[32..40].copy_from_slice(&filetime.to_le_bytes());
     r[40..44].copy_from_slice(&reason.to_le_bytes());
     r[52..56].copy_from_slice(&attrs.to_le_bytes());
     r[56..58].copy_from_slice(&(units.len() as u16).to_le_bytes());
@@ -185,9 +223,51 @@ mod tests {
             parent_frn: ROOT,
             reason: REASON_FILE_DELETE,
             attributes: 0x20,
+            time: 0,
             name: "Moonforge.txt".into(),
         };
         assert!(apply(&mut ix, v, &del));
         assert_eq!(ix.find_path(r"C:\Moonforge.txt"), None);
+    }
+
+    #[test]
+    fn edits_record_when_a_file_changed() {
+        // 2026-12-15 12:00:00 UTC as a FILETIME.
+        let ft = (1_797_336_000i64 + 11_644_473_600) * 10_000_000;
+        assert_eq!(filetime_to_unix(ft), 1_797_336_000);
+        let mut ix = Index::new();
+        let v = ix.add_volume("C:", ROOT);
+        let mut b = Batch::default();
+        b.push(0x1_0000_0000_0010, ROOT, "Starfall", Attrs::DIR);
+        b.push(
+            0x1_0000_0000_0020,
+            0x1_0000_0000_0010,
+            "plan.md",
+            Attrs::FILE,
+        );
+        ix.load(v, b);
+        let plan = ix.find_path(r"C:\Starfall\plan.md").unwrap();
+        let mut events = Vec::new();
+        // Only read, then its attributes changed: not "worked on".
+        for reason in [0x8000_0000 | 0x8000, 0x0000_0002 | 0x8000_0000] {
+            parse_records(
+                &record_bytes_at(
+                    0x1_0000_0000_0020,
+                    0x1_0000_0000_0010,
+                    reason,
+                    0x20,
+                    "plan.md",
+                    ft,
+                ),
+                |r| events.push(r),
+            );
+        }
+        assert!(!apply(&mut ix, v, &events[0]));
+        assert_eq!(ix.changed_at(plan), None);
+        // Written to: it and its folder are now recent.
+        assert!(!apply(&mut ix, v, &events[1]));
+        assert_eq!(ix.changed_at(plan), Some(1_797_336_000));
+        let dir = ix.find_path(r"C:\Starfall").unwrap();
+        assert_eq!(ix.changed_at(dir), Some(1_797_336_000));
     }
 }

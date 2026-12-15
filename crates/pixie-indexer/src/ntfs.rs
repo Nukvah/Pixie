@@ -8,7 +8,7 @@ use std::io::{self, Error, ErrorKind};
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
-use pixie_index::index::{Attrs, Batch};
+use pixie_index::index::{now_secs, Attrs, Batch, RECENT_DAYS};
 use windows_sys::Win32::Foundation::{
     CloseHandle, GetLastError, ERROR_ACCESS_DENIED, ERROR_HANDLE_EOF, ERROR_JOURNAL_NOT_ACTIVE,
     GENERIC_READ, HANDLE, INVALID_HANDLE_VALUE,
@@ -27,7 +27,7 @@ use windows_sys::Win32::System::IO::DeviceIoControl;
 use crate::bench::thousands;
 use crate::log;
 use crate::shared::Shared;
-use crate::usn::{apply, parse_records};
+use crate::usn::{apply, parse_records, REASON_WORKED_ON};
 
 const DRIVE_FIXED: u32 = 3;
 
@@ -84,6 +84,8 @@ impl Drop for Volume {
 #[derive(Clone, Copy, Debug)]
 pub struct Journal {
     pub id: u64,
+    /// The oldest change the journal still holds.
+    pub first_usn: i64,
     pub next_usn: i64,
 }
 
@@ -167,6 +169,7 @@ impl Volume {
         let data = unsafe { &*(out.as_ptr() as *const USN_JOURNAL_DATA_V0) };
         Ok(Journal {
             id: data.UsnJournalID,
+            first_usn: data.FirstUsn,
             next_usn: data.NextUsn,
         })
     }
@@ -199,6 +202,50 @@ impl Volume {
                 )
             });
         }
+    }
+
+    /// Reads the journal from its oldest change up to `j.next_usn` and adds
+    /// to `out` every file worked on (written, created or renamed) in the
+    /// last [`RECENT_DAYS`] days, as (file reference, time). The journal
+    /// usually reaches back days to weeks. Returns how many were added; a
+    /// read error ends the read early, keeping what was found so far.
+    pub fn read_history(&self, j: &Journal, out: &mut Vec<(u64, u32)>) -> usize {
+        let cutoff = now_secs().saturating_sub(RECENT_DAYS * 86_400);
+        let before = out.len();
+        let mut buf = vec![0u64; 1 << 16]; // 512 KiB
+        let mut usn = j.first_usn;
+        while usn < j.next_usn {
+            let input = READ_USN_JOURNAL_DATA_V0 {
+                StartUsn: usn,
+                ReasonMask: REASON_WORKED_ON,
+                ReturnOnlyOnClose: 0,
+                Timeout: 0,
+                BytesToWaitFor: 0,
+                UsnJournalID: j.id,
+            };
+            let got = match self.ioctl(FSCTL_READ_USN_JOURNAL, &input, &mut buf) {
+                Ok(n) => n,
+                Err(e) => {
+                    log!("{}: reading past changes stopped: {e}", self.letter);
+                    break;
+                }
+            };
+            if got < 8 {
+                break;
+            }
+            let bytes = as_bytes(&buf, got);
+            let next = i64::from_le_bytes(bytes[..8].try_into().unwrap());
+            parse_records(&bytes[8..], |r| {
+                if r.reason & REASON_WORKED_ON != 0 && r.time >= cutoff {
+                    out.push((r.frn, r.time));
+                }
+            });
+            if next <= usn {
+                break;
+            }
+            usn = next;
+        }
+        out.len() - before
     }
 
     /// Waits for the next changes after `usn` and returns them with the
@@ -285,7 +332,25 @@ fn read_and_follow(shared: &Shared, vol: u8, letter: char, first: &mut bool) -> 
         *first = false;
     }
 
+    // When files were last worked on, for "favour recent files". Searches
+    // already run meanwhile; this only adds a time to some entries.
+    let t = Instant::now();
+    let mut recent = Vec::new();
+    let found = v.read_history(&j, &mut recent);
+    {
+        let mut ix = shared.write();
+        for (frn, secs) in recent {
+            ix.touch(vol, frn, secs);
+        }
+    }
+    log!(
+        "{letter}: {} recent changes read from the change journal in {:.1} s",
+        thousands(found as u64),
+        t.elapsed().as_secs_f64()
+    );
+
     let mut usn = j.next_usn;
+    let mut last_prune = Instant::now();
     let mut out = vec![0u64; 1 << 13]; // 64 KiB
     let mut records = Vec::new();
     loop {
@@ -299,5 +364,9 @@ fn read_and_follow(shared: &Shared, vol: u8, letter: char, first: &mut bool) -> 
             apply(&mut ix, vol, r);
         }
         ix.compact_if_worth_it();
+        if last_prune.elapsed() > Duration::from_secs(3600) {
+            ix.forget_old_changes(now_secs());
+            last_prune = Instant::now();
+        }
     }
 }

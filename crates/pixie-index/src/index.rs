@@ -11,8 +11,13 @@
 //! Entries are never renumbered while the index is in use, except by
 //! [`Index::compact`]: a deleted entry is only marked, so ids held by a
 //! running search stay valid.
+//!
+//! When each entry last changed is kept only for entries that changed in the
+//! last [`RECENT_DAYS`] days, in a small side table: the search uses it to
+//! put recently changed files first, and older times would never matter.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
+use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::{Arc, Mutex};
 
 use crate::fold::{char_mask, fold_char, needs_folded_copy};
@@ -85,6 +90,41 @@ impl Attrs {
     }
 }
 
+/// How far back change times are remembered.
+pub const RECENT_DAYS: u32 = 30;
+
+/// Seconds since 1970, cut to fit a `u32` (good until 2106).
+pub fn unix_secs(t: std::time::SystemTime) -> u32 {
+    t.duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs().min(u32::MAX as u64) as u32)
+        .unwrap_or(0)
+}
+
+pub fn now_secs() -> u32 {
+    unix_secs(std::time::SystemTime::now())
+}
+
+/// Entry ids are small, dense numbers: a multiply spreads them well enough
+/// and costs far less than the default hasher in the search's inner loop.
+#[derive(Default)]
+pub struct IdHasher(u64);
+
+impl Hasher for IdHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = (self.0 << 8 | b as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        }
+    }
+    fn write_u32(&mut self, i: u32) {
+        self.0 = (i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    }
+}
+
+type ChangedAt = HashMap<EntryId, u32, BuildHasherDefault<IdHasher>>;
+
 /// Records collected outside the index lock, then added in one go by
 /// [`Index::load`]. Compact on purpose: a whole drive passes through it.
 #[derive(Default)]
@@ -94,6 +134,8 @@ pub struct Batch {
     attrs: Vec<Attrs>,
     name_end: Vec<u32>,
     names: String,
+    /// (position in the batch, when it last changed), recent ones only.
+    changed: Vec<(u32, u32)>,
 }
 
 impl Batch {
@@ -103,6 +145,14 @@ impl Batch {
         self.attrs.push(attrs);
         self.names.push_str(name);
         self.name_end.push(self.names.len() as u32);
+    }
+
+    /// When the record pushed last changed (seconds since 1970). Times
+    /// older than [`RECENT_DAYS`] before `now` are not kept.
+    pub fn changed_at(&mut self, secs: u32, now: u32) {
+        if !self.keys.is_empty() && secs >= now.saturating_sub(RECENT_DAYS * 86_400) {
+            self.changed.push((self.keys.len() as u32 - 1, secs));
+        }
     }
 
     pub fn len(&self) -> usize {
@@ -144,6 +194,8 @@ pub struct Index {
     /// Folders ordered so every parent comes before its children; built
     /// when the folder-path search first needs it after a change.
     dir_order: Mutex<Option<Arc<DirOrder>>>,
+    /// When recently changed entries last changed, in seconds since 1970.
+    changed_at: ChangedAt,
 }
 
 /// Live folders grouped by depth, so a pass over them can handle each
@@ -173,6 +225,7 @@ impl Default for Index {
             changes: VecDeque::new(),
             changes_from: 1,
             dir_order: Mutex::new(None),
+            changed_at: ChangedAt::default(),
         }
     }
 }
@@ -352,6 +405,49 @@ impl Index {
                 .map(|v| v.by_key.capacity() * 4)
                 .sum::<usize>()
             + self.changes.capacity() * 16
+            // Key, value and one control byte per bucket.
+            + self.changed_at.capacity() * 9
+    }
+
+    /// When `i` last changed (seconds since 1970), if within the last
+    /// [`RECENT_DAYS`] days as far as the index knows.
+    pub fn changed_at(&self, i: EntryId) -> Option<u32> {
+        if self.changed_at.is_empty() {
+            return None;
+        }
+        self.changed_at.get(&i).copied()
+    }
+
+    /// Entries with a known recent change time.
+    pub fn recent_count(&self) -> usize {
+        self.changed_at.len()
+    }
+
+    /// Notes that the entry with `key` changed at `secs`, and so did the
+    /// folder it is in (a folder you work in is a folder you look for).
+    /// Older times than the one already known are ignored.
+    pub fn touch(&mut self, vol: u8, key: u64, secs: u32) {
+        let id = self.lookup(vol, key);
+        if id == NONE || self.is_deleted(id) {
+            return;
+        }
+        self.touch_id(id, secs);
+        let p = self.parent[id as usize];
+        if p != NONE && self.flags[p as usize] & flag::ROOT == 0 {
+            self.touch_id(p, secs);
+        }
+    }
+
+    fn touch_id(&mut self, id: EntryId, secs: u32) {
+        let t = self.changed_at.entry(id).or_insert(secs);
+        *t = (*t).max(secs);
+    }
+
+    /// Forgets change times older than [`RECENT_DAYS`] before `now`.
+    pub fn forget_old_changes(&mut self, now: u32) {
+        let cutoff = now.saturating_sub(RECENT_DAYS * 86_400);
+        self.changed_at.retain(|_, t| *t >= cutoff);
+        self.changed_at.shrink_to_fit();
     }
 
     fn write_name(&mut self, name: &str) -> (u32, u16, u16, u64) {
@@ -470,6 +566,8 @@ impl Index {
         let root_key = self.volumes[vol as usize].root_key;
         let mut start = 0usize;
         let mut kept = Vec::with_capacity(n);
+        // Batch position to entry, for the change times below.
+        let mut entry_of = vec![NONE; if batch.changed.is_empty() { 0 } else { n }];
         for k in 0..n {
             let end = batch.name_end[k] as usize;
             let name = &batch.names[start..end];
@@ -481,6 +579,9 @@ impl Index {
             // Parents are linked below, once every key is known.
             let id = self.push_entry(NONE, name, batch.attrs[k], vol);
             self.set_key(vol, key, id);
+            if let Some(e) = entry_of.get_mut(k) {
+                *e = id;
+            }
             kept.push(k);
         }
         for (j, &k) in kept.iter().enumerate() {
@@ -493,6 +594,12 @@ impl Index {
             };
         }
         self.break_cycles(first);
+        for &(k, secs) in &batch.changed {
+            let id = entry_of[k as usize];
+            if id != NONE {
+                self.touch_id(id, secs);
+            }
+        }
         self.generation += 1;
         self.changes.clear();
         self.changes_from = self.generation;
@@ -615,6 +722,9 @@ impl Index {
         self.flags[i] |= flag::DELETED;
         self.mask[i] = 0;
         self.deleted += 1;
+        if !self.changed_at.is_empty() {
+            self.changed_at.remove(&id);
+        }
     }
 
     /// Forgets everything on a volume but its root, before it is read again
@@ -686,6 +796,12 @@ impl Index {
             flags.push(self.flags[i]);
             mask.push(self.mask[i]);
         }
+        self.changed_at = self
+            .changed_at
+            .iter()
+            .filter(|(&i, _)| new_id[i as usize] != NONE)
+            .map(|(&i, &t)| (new_id[i as usize], t))
+            .collect();
         for v in &mut self.volumes {
             v.root = new_id[v.root as usize];
             for slot in v.by_key.iter_mut() {
@@ -963,6 +1079,41 @@ mod tests {
         b.push(40, 5, "Cobalt", Attrs::DIR);
         ix.load(v, b);
         assert_eq!(ix.len(), 2);
+    }
+
+    #[test]
+    fn change_times_follow_entries() {
+        let now = 2_000_000_000;
+        let mut ix = Index::new();
+        let v = ix.add_volume("C:", 5);
+        let mut b = Batch::default();
+        b.push(10, 5, "Starfall", Attrs::DIR);
+        b.push(11, 10, "Lumen.txt", Attrs::FILE);
+        b.changed_at(now - 60, now);
+        b.push(12, 10, "Cobalt.txt", Attrs::FILE);
+        b.changed_at(now - 40 * 86_400, now); // too old to keep
+        ix.load(v, b);
+        let lumen = id_of(&ix, "Lumen.txt");
+        let cobalt = id_of(&ix, "Cobalt.txt");
+        assert_eq!(ix.changed_at(lumen), Some(now - 60));
+        assert_eq!(ix.changed_at(cobalt), None);
+        // A change marks the file and its folder; older news is ignored.
+        ix.touch(v, 12, now - 10);
+        ix.touch(v, 12, now - 500);
+        assert_eq!(ix.changed_at(cobalt), Some(now - 10));
+        assert_eq!(ix.changed_at(id_of(&ix, "Starfall")), Some(now - 10));
+        assert_eq!(ix.changed_at(0), None, "drive roots are never marked");
+        // Renumbering keeps them; deleting drops them.
+        ix.remove(v, 11);
+        for k in 100..200u64 {
+            ix.upsert(v, k, 10, &format!("Mirelle {k}.png"), Attrs::FILE);
+            ix.remove(v, k);
+        }
+        ix.compact();
+        assert_eq!(ix.changed_at(id_of(&ix, "Cobalt.txt")), Some(now - 10));
+        assert_eq!(ix.recent_count(), 2);
+        ix.forget_old_changes(now + 31 * 86_400);
+        assert_eq!(ix.recent_count(), 0);
     }
 
     #[test]

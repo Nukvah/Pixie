@@ -40,9 +40,10 @@ pub fn available() -> bool {
 }
 
 impl Remote {
-    /// Starts the worker. `deliver` runs on the worker thread and must pass
-    /// the answer on to the UI thread.
-    pub fn start(deliver: impl Fn(Answer) + Send + 'static) -> Remote {
+    /// Starts the worker. `recent` asks the indexer to favour files changed
+    /// lately. `deliver` runs on the worker thread and must pass the answer
+    /// on to the UI thread.
+    pub fn start(recent: bool, deliver: impl Fn(Answer) + Send + 'static) -> Remote {
         let (tx, rx) = mpsc::channel::<Query>();
         std::thread::Builder::new()
             .name("pixie-files".into())
@@ -53,15 +54,16 @@ impl Remote {
                     while let Ok(newer) = rx.try_recv() {
                         q = newer;
                     }
-                    let req = Request::Search {
+                    let mut req = Request::Search {
                         gen: q.gen,
                         limit: q.limit,
                         query: q.text,
                         ext: q.ext,
+                        recent,
                     };
                     // One retry: the indexer may have restarted since.
                     let mut answer = None;
-                    for _ in 0..2 {
+                    for _ in 0..3 {
                         if client.is_none() {
                             client = Client::connect().ok();
                         }
@@ -81,6 +83,9 @@ impl Remote {
                                 });
                                 break;
                             }
+                            // An indexer older than the "recent" option
+                            // refuses the request: ask again without it.
+                            Ok(Response::Error(_)) if without_recent(&mut req) => {}
                             Ok(_) => break,
                             Err(_) => client = None,
                         }
@@ -94,6 +99,17 @@ impl Remote {
 
     pub fn search(&self, q: Query) {
         let _ = self.tx.send(q);
+    }
+}
+
+/// Turns the "recent" option off in `req`; false when it already was.
+fn without_recent(req: &mut Request) -> bool {
+    match req {
+        Request::Search { recent, .. } if *recent => {
+            *recent = false;
+            true
+        }
+        _ => false,
     }
 }
 
