@@ -22,6 +22,14 @@ pub fn quit_requested() -> bool {
     QUIT.load(Ordering::Relaxed)
 }
 
+/// Set by the "Pixie Settings" command; the window opens Settings.
+static SETTINGS: AtomicBool = AtomicBool::new(false);
+
+/// True once after "Pixie Settings" ran.
+pub fn take_settings_request() -> bool {
+    SETTINGS.swap(false, Ordering::Relaxed)
+}
+
 /// What the action panel (Tab) offers for a result.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Act {
@@ -144,6 +152,10 @@ fn launch_desktop_file(path: &Path) -> Result<(), String> {
 fn run_command(name: &str) -> Result<(), String> {
     if name == "Quit Pixie" {
         QUIT.store(true, Ordering::Relaxed);
+        return Ok(());
+    }
+    if name == "Pixie Settings" {
+        SETTINGS.store(true, Ordering::Relaxed);
         return Ok(());
     }
     #[cfg(windows)]
