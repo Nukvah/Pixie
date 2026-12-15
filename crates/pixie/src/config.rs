@@ -9,15 +9,49 @@
 //! scan_limit = 400000
 //! # Put files changed in the last weeks first (on or off)
 //! recent_files = on
+//! # Colours: dark, light, or system (follow Windows' app mode)
+//! theme = dark
 //! ```
 
 use std::path::PathBuf;
+
+/// Which colours Pixie uses.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Theme {
+    Dark,
+    Light,
+    /// Light or dark, as the system's app mode is.
+    System,
+}
+
+impl Theme {
+    pub const ALL: [Theme; 3] = [Theme::Dark, Theme::Light, Theme::System];
+
+    /// The word in `config.txt`.
+    pub fn word(self) -> &'static str {
+        match self {
+            Theme::Dark => "dark",
+            Theme::Light => "light",
+            Theme::System => "system",
+        }
+    }
+
+    fn from_word(word: &str) -> Option<Theme> {
+        match word.to_ascii_lowercase().as_str() {
+            "dark" => Some(Theme::Dark),
+            "light" => Some(Theme::Light),
+            "system" | "auto" => Some(Theme::System),
+            _ => None,
+        }
+    }
+}
 
 pub struct Config {
     pub hotkey: String,
     pub scan_limit: usize,
     /// Ask the indexer to favour files changed lately.
     pub recent_files: bool,
+    pub theme: Theme,
 }
 
 impl Default for Config {
@@ -28,6 +62,7 @@ impl Default for Config {
             hotkey: "Alt+Space".into(),
             scan_limit: 400_000,
             recent_files: true,
+            theme: Theme::Dark,
         }
     }
 }
@@ -45,10 +80,19 @@ pub fn load() -> Config {
 
 /// Saves a new hotkey, keeping the rest of the file as it is.
 pub fn save_hotkey(hotkey: &str) -> std::io::Result<()> {
+    save("hotkey", hotkey)
+}
+
+/// Saves the theme, keeping the rest of the file as it is.
+pub fn save_theme(theme: Theme) -> std::io::Result<()> {
+    save("theme", theme.word())
+}
+
+fn save(key: &str, value: &str) -> std::io::Result<()> {
     let path = dir().join("config.txt");
     let text = std::fs::read_to_string(&path).unwrap_or_default();
     std::fs::create_dir_all(dir())?;
-    std::fs::write(path, with_setting(&text, "hotkey", hotkey))
+    std::fs::write(path, with_setting(&text, key, value))
 }
 
 /// The file's text with `key` set to `value`: the first line that sets it is
@@ -98,6 +142,11 @@ pub fn parse(text: &str) -> Config {
                 "off" | "false" | "no" | "0" => c.recent_files = false,
                 _ => {}
             },
+            ("theme", v) => {
+                if let Some(t) = Theme::from_word(v) {
+                    c.theme = t;
+                }
+            }
             _ => {}
         }
     }
@@ -119,6 +168,13 @@ mod tests {
         assert!(d.recent_files, "on unless turned off");
         assert!(!parse("recent_files = Off").recent_files);
         assert!(parse("recent_files = maybe").recent_files);
+        assert_eq!(d.theme, Theme::Dark, "dark unless set");
+        assert_eq!(parse("theme = Light").theme, Theme::Light);
+        assert_eq!(parse("theme = system").theme, Theme::System);
+        assert_eq!(parse("theme = purple").theme, Theme::Dark);
+        for t in Theme::ALL {
+            assert_eq!(parse(&with_setting("", "theme", t.word())).theme, t);
+        }
     }
 
     #[test]
