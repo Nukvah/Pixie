@@ -6,6 +6,7 @@ pub mod calc;
 pub mod item;
 pub mod query;
 pub mod rank;
+pub mod typo;
 
 pub use item::{Item, ItemKind};
 pub use query::Query;

@@ -12,6 +12,11 @@
 //!    name match is weak when a word's letters are spread thin across it
 //!    (`dwnld` in `QdewWinNelHelperd.dll`); weak matches rank below good
 //!    ones and below folder-path matches, and don't count as good results.
+//!    Words of four letters or more also match with one wrong letter
+//!    (`raport`, `invocie`), scored like the word typed right minus a
+//!    penalty as big as a weak match's: `raport` finds `report.pdf` before
+//!    names that hold its letters spread thin, but a name that holds them
+//!    well wins over a fixed one.
 //! 5. Optionally, files and folders changed in the last weeks get a bonus
 //!    that fades with age (see [`recent_bonus`]): enough to put the report
 //!    you edited this morning above last year's copies of it, not enough to
@@ -28,6 +33,7 @@ use memchr::{memchr, memchr2, memmem};
 use nucleo_matcher::pattern::{AtomKind, CaseMatching, Normalization, Pattern};
 use nucleo_matcher::Utf32Str as Hay;
 use nucleo_matcher::{Config, Matcher, Utf32Str};
+use pixie_core::typo::{self, Typo};
 use rayon::prelude::*;
 
 use crate::fold::{char_mask, fold};
@@ -43,6 +49,9 @@ pub const PATH_FALLBACK: usize = 50;
 /// other. (A letter matched alone scores 16; runs and word starts add more.)
 const WEAK_PER_LETTER: u32 = 18;
 const WEAK_PENALTY: u32 = 60;
+/// A name found only by forgiving a wrong letter ranks below the same
+/// name typed right, as far as a weak match does.
+pub const TYPO_PENALTY: u32 = WEAK_PENALTY;
 /// The rest mirror pixie-core's ranking so scores can be merged.
 const NAME_BONUS: u32 = 40;
 const FOLDER_BOOST: u32 = 10;
@@ -75,15 +84,17 @@ pub struct Timing {
     pub filter: Duration,
     pub score: Duration,
     pub path: Duration,
+    pub typo: Duration,
     pub survivors: usize,
     pub path_survivors: usize,
+    pub typo_survivors: usize,
     pub pre_ranked: bool,
     pub reused: bool,
 }
 
 impl Timing {
     pub fn total(&self) -> Duration {
-        self.filter + self.score + self.path
+        self.filter + self.score + self.path + self.typo
     }
 }
 
@@ -187,7 +198,7 @@ impl Searcher {
         } else {
             &survivors
         };
-        let (name_top, good) = to_score
+        let (name_top, mut good) = to_score
             .par_chunks(256)
             .map_init(
                 || (Matcher::new(Config::DEFAULT), Vec::<char>::new()),
@@ -226,17 +237,103 @@ impl Searcher {
             );
         t.score = start.elapsed();
 
+        // One wrong letter. Pre-ranked lists hold thousands of names that
+        // match as typed.
+        let start = Instant::now();
+        let mut top = name_top;
+        let mut fixes: Vec<(EntryId, String)> = Vec::new();
+        let wanted = !t.pre_ranked && tokens.len() <= 8;
+        let typos: Vec<Option<Typo>> = tokens
+            .iter()
+            .map(|w| {
+                // A word with a separator in it is about folders.
+                (!w.contains(&(SEP as u8))).then(|| Typo::new(w)).flatten()
+            })
+            .collect();
+        if wanted && typos.iter().any(Option::is_some) {
+            let found = typo_survivors(idx, &tokens, &typos, ext.as_deref());
+            t.typo_survivors = found.len();
+            let shortlist = if found.len() > PRE_RANK_KEEP {
+                pre_rank(&found, |i| -(idx.name(i).len() as i32))
+            } else {
+                found
+            };
+            let (typo_top, found_fixes, typo_good) = shortlist
+                .par_chunks(64)
+                .map_init(
+                    || (Matcher::new(Config::DEFAULT), Vec::<char>::new()),
+                    |(m, buf), chunk| {
+                        let mut heap = Heap::with_capacity(limit + 1);
+                        let mut fixes = Vec::new();
+                        let mut good = 0;
+                        for &i in chunk {
+                            let Some(place) = placement(idx, i, &opts.hidden) else {
+                                continue;
+                            };
+                            if !place.visible {
+                                continue;
+                            }
+                            let (name, f) = idx.match_name(i);
+                            let Some(fix) = typo::corrected(&tokens, &typos, name, !f) else {
+                                continue;
+                            };
+                            let pattern = Pattern::new(
+                                &fix,
+                                CaseMatching::Ignore,
+                                Normalization::Smart,
+                                AtomKind::Fuzzy,
+                            );
+                            let Some((raw, weak)) =
+                                score_words(&pattern, Utf32Str::new(idx.name(i), buf), m)
+                            else {
+                                continue;
+                            };
+                            let first = fix.split(' ').next().unwrap_or("").as_bytes();
+                            let raw = raw + NAME_BONUS + start_bonus(name, first, f);
+                            let minus = TYPO_PENALTY + if weak { WEAK_PENALTY } else { 0 };
+                            let s = final_score(idx, i, raw - minus.min(raw), &place, opts.recent);
+                            push_top(&mut heap, limit, s, i);
+                            fixes.push((i, fix));
+                            good += !weak as usize;
+                        }
+                        (heap, fixes, good)
+                    },
+                )
+                .reduce(
+                    || (Heap::new(), Vec::new(), 0),
+                    |(a, mut fa, ga), (b, fb, gb)| {
+                        fa.extend(fb);
+                        (merge(a, b, limit), fa, ga + gb)
+                    },
+                );
+            fixes = found_fixes;
+            good += typo_good;
+            top = merge(top, typo_top, limit);
+        }
+        t.typo = start.elapsed();
+        // Names found with a wrong letter are not looked for again in
+        // their folders.
+        let with_fixes;
+        let matched: &[EntryId] = if fixes.is_empty() {
+            &survivors
+        } else {
+            let mut v = survivors.clone();
+            v.extend(fixes.iter().map(|(i, _)| *i));
+            v.sort_unstable();
+            with_fixes = v;
+            &with_fixes
+        };
+
         // 4. Folder paths, when names alone give few results.
         let start = Instant::now();
         let mut path_ids = Vec::new();
-        let mut top = name_top;
         // Pre-ranked lists hold thousands of names; enough of them are good.
         if !t.pre_ranked
             && good < PATH_FALLBACK
             && tokens.len() <= 8
             && tokens.iter().all(|t| t.len() < 255)
         {
-            let found = path_survivors(idx, &tokens, ext.as_deref(), &survivors);
+            let found = path_survivors(idx, &tokens, ext.as_deref(), matched);
             t.path_survivors = found.len();
             let shortlist = if found.len() > PRE_RANK_KEEP {
                 pre_rank(&found, |i| cheap_path_score(idx, i, &tokens))
@@ -284,7 +381,7 @@ impl Searcher {
             .map(|Reverse((s, Reverse(i)))| (s, i))
             .collect();
         ranked.sort_unstable_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
-        let hits = highlight(idx, &pattern, &ranked, &path_ids);
+        let hits = highlight(idx, &pattern, &ranked, &path_ids, &fixes);
 
         self.prev_query = folded;
         self.prev_ext = opts.ext.clone();
@@ -314,6 +411,7 @@ fn highlight(
     pattern: &Pattern,
     ranked: &[(u32, EntryId)],
     by_path: &[EntryId],
+    fixes: &[(EntryId, String)],
 ) -> Vec<FileHit> {
     let mut name_m = Matcher::new(Config::DEFAULT);
     let mut path_m = Matcher::new(Config::DEFAULT.match_paths());
@@ -342,6 +440,16 @@ fn highlight(
                         hit.name_hits.push(k - loc_chars - 1);
                     }
                 }
+            } else if let Some((_, fix)) = fixes.iter().find(|(i, _)| *i == id) {
+                // The letters of the word as it is written in the name.
+                let fixed = Pattern::new(
+                    fix,
+                    CaseMatching::Ignore,
+                    Normalization::Smart,
+                    AtomKind::Fuzzy,
+                );
+                fixed.indices(Utf32Str::new(idx.name(id), &mut buf), &mut name_m, &mut ix);
+                hit.name_hits.extend(ix.iter().copied());
             } else {
                 pattern.indices(Utf32Str::new(idx.name(id), &mut buf), &mut name_m, &mut ix);
                 hit.name_hits.extend(ix.iter().copied());
@@ -614,6 +722,60 @@ fn path_survivors(
         .collect()
 }
 
+/// Entries whose names match every word, at least one of them only with
+/// one wrong letter (see [`pixie_core::typo`]). Such names never match all
+/// words as typed, so none of them is a name survivor already.
+fn typo_survivors(
+    idx: &Index,
+    tokens: &[&[u8]],
+    typos: &[Option<Typo>],
+    ext: Option<&[u8]>,
+) -> Vec<EntryId> {
+    // Every character of a word that can't be forgiven must be there; of
+    // the others, all but one.
+    let exact = tokens
+        .iter()
+        .zip(typos)
+        .filter(|(_, t)| t.is_none())
+        .fold(0, |m, (w, _)| m | char_mask(w));
+    let loose: Vec<u64> = tokens
+        .iter()
+        .zip(typos)
+        .filter(|(_, t)| t.is_some())
+        .map(|(w, _)| char_mask(w))
+        .collect();
+    (0..idx.slots() as EntryId)
+        .into_par_iter()
+        .filter(|&i| {
+            let f = idx.flags(i);
+            let m = idx.mask(i);
+            if f & (flag::DELETED | flag::ROOT) != 0
+                || m & exact != exact
+                || loose.iter().any(|l| (l & !m).count_ones() > 1)
+            {
+                return false;
+            }
+            let (name, folded) = idx.match_name(i);
+            if let Some(e) = ext {
+                if f & flag::DIR != 0 || !ends_with_ci(name, e, folded) {
+                    return false;
+                }
+            }
+            let mut fixed = false;
+            for (w, t) in tokens.iter().zip(typos) {
+                if is_subseq(w, name, folded) {
+                    continue;
+                }
+                match t {
+                    Some(t) if t.is_in(name, !folded) => fixed = true,
+                    _ => return false,
+                }
+            }
+            fixed
+        })
+        .collect()
+}
+
 /// Keeps the `PRE_RANK_KEEP` entries with the highest rough score.
 fn pre_rank(ids: &[EntryId], score: impl Fn(EntryId) -> i32 + Sync) -> Vec<EntryId> {
     let keep_best = |mut v: Vec<(i32, EntryId)>| {
@@ -807,6 +969,36 @@ mod tests {
         let q = format!("rep{SEP}sum");
         let (hits, _) = s.search(&ix, &q, &opts());
         assert_eq!(names(&ix, &hits), vec!["summary.txt"]);
+    }
+
+    #[test]
+    fn forgives_one_wrong_letter() {
+        let (mut ix, v) = sample();
+        let mut s = Searcher::new();
+        let (hits, t) = s.search(&ix, "raport", &opts());
+        let n = names(&ix, &hits);
+        // Ranked as "report" would be: folders first, node_modules last.
+        assert_eq!(n, ["Reports", "report-q3.pdf", "report-lib.js"]);
+        assert_eq!(t.typo_survivors, 3);
+        // The letters of "report" light up, not those of "raport".
+        assert_eq!(hits[1].name_hits, vec![0, 1, 2, 3, 4, 5]);
+        // Swapped letters, in the second word.
+        let (hits, _) = s.search(&ix, "starfall ntoes", &opts());
+        assert_eq!(names(&ix, &hits), vec!["Starfall notes.txt"]);
+        // A name typed right comes before one found by forgiving a letter.
+        ix.upsert(v, 40, 10, "raport.txt", Attrs::FILE);
+        let (hits, _) = Searcher::new().search(&ix, "raport", &opts());
+        let n = names(&ix, &hits);
+        assert_eq!(n[0], "raport.txt", "{n:?}");
+        assert!(hits[0].score > hits[1].score + TYPO_PENALTY / 2, "{hits:?}");
+        // Two wrong letters, or a short word, are not forgiven.
+        assert!(s.search(&ix, "rapirx", &opts()).0.is_empty());
+        assert!(s.search(&ix, "rqz", &opts()).0.is_empty());
+        // Nor is a word that names folders.
+        assert!(s
+            .search(&ix, &format!("raport{SEP}sum"), &opts())
+            .0
+            .is_empty());
     }
 
     #[test]

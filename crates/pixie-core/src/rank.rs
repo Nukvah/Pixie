@@ -6,18 +6,23 @@
 //! `dwnld rpt` still finds `Downloads/report.pdf`, at a lower score.
 //! Only files and folders fall back to the path; for apps and commands the
 //! location is a description, and matching it would only add noise.
+//! A word of four letters or more with one wrong letter (`lumne`) also
+//! matches, scored as the word typed right minus a penalty (see
+//! [`crate::typo`]).
 //! Final score = fuzzy score + type boost + frecency boost − depth penalty.
 
 use std::collections::HashMap;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
+use nucleo_matcher::chars::{normalize, to_lower_case};
+use nucleo_matcher::pattern::{AtomKind, CaseMatching, Normalization, Pattern};
 use nucleo_matcher::Utf32Str as Hay;
 use nucleo_matcher::{Config, Matcher, Utf32Str};
 
 use crate::item::{Item, ItemKind};
 use crate::query::Query;
+use crate::typo::{self, Typo};
 
 /// A ranked result, pointing into [`Index::items`].
 #[derive(Clone, Debug, PartialEq)]
@@ -52,6 +57,18 @@ const NAME_BONUS: u32 = 40;
 /// starts add more.) pixie-index uses the same rule.
 const WEAK_PER_LETTER: u32 = 18;
 const WEAK_PENALTY: u32 = 60;
+/// A name found only by forgiving a wrong letter ranks below the same name
+/// typed right, as far as a weak match does. pixie-index uses the same.
+const TYPO_PENALTY: u32 = WEAK_PENALTY;
+
+/// How an item matched, which decides the letters that light up.
+#[derive(Clone, Debug, PartialEq)]
+enum By {
+    Name,
+    Path,
+    /// The query as the name writes it, with a wrong letter fixed.
+    Typo(String),
+}
 
 impl Index {
     pub fn new(items: Vec<Item>) -> Self {
@@ -117,6 +134,24 @@ impl Index {
         }
     }
 
+    /// A file or folder was renamed from `from` to `to`: its entry and its
+    /// history follow it.
+    pub fn renamed(&mut self, from: &Path, to: &Path) {
+        let name = to
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        for k in 0..self.items.len() {
+            if self.items[k].target == from {
+                self.items[k].target = to.to_path_buf();
+                self.items[k].name = name.clone();
+                self.full[k] = full_text(&self.items[k]);
+            }
+        }
+        self.frecency
+            .rename(&from.to_string_lossy(), &to.to_string_lossy());
+    }
+
     /// The boost frecency gives an item now. Lets results ranked elsewhere
     /// (by the indexer) be merged with this index's results.
     pub fn boost_for(&self, item: &Item) -> u32 {
@@ -146,7 +181,19 @@ impl Index {
 
         let pattern = Pattern::parse(text, CaseMatching::Ignore, Normalization::Smart);
         let first_word = text.split_whitespace().next().unwrap_or("").to_lowercase();
-        let mut scored: Vec<(u32, usize, bool)> = Vec::new();
+        // Words that may have a wrong letter. Words with search syntax in
+        // them (`^`, `$`, `!`, `'`) mean exactly what they say.
+        let words: Vec<Vec<u8>> = text
+            .split_whitespace()
+            .map(|w| fold(w).into_bytes())
+            .collect();
+        let plain = !text.contains(['^', '$', '!', '\'', '\\', '/']);
+        let typos: Vec<Option<Typo>> = words
+            .iter()
+            .map(|w| plain.then(|| Typo::new(w)).flatten())
+            .collect();
+        let any_typo = typos.iter().any(Option::is_some);
+        let mut scored: Vec<(u32, usize, By)> = Vec::new();
         for (idx, item) in self.items.iter().enumerate() {
             if !keep(item) {
                 continue;
@@ -171,38 +218,53 @@ impl Index {
                 )
             };
             let has_path = matches!(item.kind, ItemKind::File | ItemKind::Folder);
-            let (raw, by_name) = match by_name {
-                Some((s, false)) => (s, true),
+            let mut found = match by_name {
+                Some((s, false)) => Some((s, By::Name)),
                 Some((s, true)) => match has_path.then(by_path).flatten() {
-                    Some(p) if p > s => (p, false),
-                    _ => (s, true),
+                    Some(p) if p > s => Some((p, By::Path)),
+                    _ => Some((s, By::Name)),
                 },
-                None => match has_path.then(by_path).flatten() {
-                    Some(p) => (p, false),
-                    None => continue,
-                },
+                None => has_path.then(by_path).flatten().map(|p| (p, By::Path)),
+            };
+            // A wrong letter, unless the name already matches well.
+            if any_typo && !matches!(by_name, Some((_, false))) {
+                let fixed = typo_score(
+                    &words,
+                    &typos,
+                    &item.name,
+                    &mut self.name_matcher,
+                    &mut self.buf,
+                );
+                if let Some((s, fix)) = fixed {
+                    if found.as_ref().is_none_or(|(raw, _)| s > *raw) {
+                        found = Some((s, By::Typo(fix)));
+                    }
+                }
+            }
+            let Some((raw, by)) = found else {
+                continue;
             };
             let score = raw + item.kind.boost() + self.frecency_boost(item, now)
                 - depth_penalty(&item.location).min(raw + item.kind.boost());
-            scored.push((score, idx, by_name));
+            scored.push((score, idx, by));
         }
 
         top_k(&mut scored, limit);
         scored
             .into_iter()
-            .map(|(score, idx, by_name)| self.hit(&pattern, idx, score, by_name))
+            .map(|(score, idx, by)| self.hit(&pattern, idx, score, by))
             .collect()
     }
 
     /// With an empty query, show what was opened recently.
     fn recent(&self, limit: usize, now: u64) -> Vec<Hit> {
-        let mut scored: Vec<(u32, usize, bool)> = self
+        let mut scored: Vec<(u32, usize, By)> = self
             .items
             .iter()
             .enumerate()
             .filter_map(|(idx, it)| {
                 let b = self.frecency_boost(it, now);
-                (b > 0).then_some((b, idx, true))
+                (b > 0).then_some((b, idx, By::Name))
             })
             .collect();
         top_k(&mut scored, limit);
@@ -225,10 +287,23 @@ impl Index {
         (w * 12.0).min(120.0) as u32
     }
 
-    fn hit(&mut self, pattern: &Pattern, idx: usize, score: u32, by_name: bool) -> Hit {
+    fn hit(&mut self, pattern: &Pattern, idx: usize, score: u32, by: By) -> Hit {
         let mut idxs = Vec::new();
         let item = &self.items[idx];
-        let (name_hits, location_hits) = if by_name {
+        let fixed;
+        let pattern = match &by {
+            By::Typo(fix) => {
+                fixed = Pattern::new(
+                    fix,
+                    CaseMatching::Ignore,
+                    Normalization::Smart,
+                    AtomKind::Fuzzy,
+                );
+                &fixed
+            }
+            _ => pattern,
+        };
+        let (name_hits, location_hits) = if by != By::Path {
             pattern.indices(
                 Utf32Str::new(&item.name, &mut self.buf),
                 &mut self.name_matcher,
@@ -280,6 +355,54 @@ fn score_words(pattern: &Pattern, hay: Hay<'_>, m: &mut Matcher) -> Option<(u32,
     Some((total, weak))
 }
 
+/// The score of a name that matches only with a wrong letter in a word,
+/// and the query as the name writes it.
+fn typo_score(
+    words: &[Vec<u8>],
+    typos: &[Option<Typo>],
+    name: &str,
+    m: &mut Matcher,
+    buf: &mut Vec<char>,
+) -> Option<(u32, String)> {
+    let folded;
+    let (hay, ascii) = if name.is_ascii() {
+        (name.as_bytes(), true)
+    } else {
+        folded = fold(name);
+        (folded.as_bytes(), false)
+    };
+    // The quick check first: most names have no such word at all.
+    if !typos.iter().flatten().any(|t| t.is_in(hay, ascii)) {
+        return None;
+    }
+    let refs: Vec<&[u8]> = words.iter().map(Vec::as_slice).collect();
+    let fix = typo::corrected(&refs, typos, hay, ascii)?;
+    let pattern = Pattern::new(
+        &fix,
+        CaseMatching::Ignore,
+        Normalization::Smart,
+        AtomKind::Fuzzy,
+    );
+    let (s, weak) = score_words(&pattern, Utf32Str::new(name, buf), m)?;
+    let first = fix.split(' ').next().unwrap_or("");
+    let s = s + NAME_BONUS + start_bonus(name, first);
+    let minus = TYPO_PENALTY + if weak { WEAK_PENALTY } else { 0 };
+    Some((s - minus.min(s), fix))
+}
+
+/// Case and accents, one character for one, as nucleo and pixie-index do.
+fn fold(s: &str) -> String {
+    s.chars()
+        .map(|c| {
+            if c.is_ascii() {
+                c.to_ascii_lowercase()
+            } else {
+                to_lower_case(normalize(c))
+            }
+        })
+        .collect()
+}
+
 /// Typing the start of a name, or of a word in it, should beat letters
 /// scattered across a long name, even when the long name is an app.
 fn start_bonus(name: &str, first_word: &str) -> u32 {
@@ -315,8 +438,8 @@ fn sorted(mut v: Vec<usize>) -> Vec<usize> {
 
 /// Keeps the `k` best entries, sorted best first, ties broken by shorter index
 /// (earlier items, which are apps and commands, win ties).
-fn top_k(v: &mut Vec<(u32, usize, bool)>, k: usize) {
-    let cmp = |a: &(u32, usize, bool), b: &(u32, usize, bool)| b.0.cmp(&a.0).then(a.1.cmp(&b.1));
+fn top_k(v: &mut Vec<(u32, usize, By)>, k: usize) {
+    let cmp = |a: &(u32, usize, By), b: &(u32, usize, By)| b.0.cmp(&a.0).then(a.1.cmp(&b.1));
     if v.len() > k && k > 0 {
         v.select_nth_unstable_by(k - 1, cmp);
         v.truncate(k);
@@ -379,6 +502,13 @@ impl Frecency {
             .collect();
         v.sort_by(|a, b| b.0.total_cmp(&a.0));
         v.into_iter().take(n).map(|(_, k)| k.clone()).collect()
+    }
+
+    /// Moves the history of `from` to `to`.
+    pub fn rename(&mut self, from: &str, to: &str) {
+        if let Some(e) = self.entries.remove(from) {
+            self.entries.insert(to.to_string(), e);
+        }
     }
 
     pub fn record(&mut self, key: &str, now: u64) {
@@ -542,6 +672,42 @@ mod tests {
     }
 
     #[test]
+    fn forgives_one_wrong_letter() {
+        let mut ix = index();
+        ix.extend([Item::new(
+            "Moonforge Studio",
+            "Start Menu",
+            "moonforge.lnk",
+            ItemKind::App,
+        )]);
+        let hits = ix.search(&Query::parse("moonfroge"), 10);
+        assert_eq!(ix.items()[hits[0].idx].name, "Moonforge Studio");
+        // The letters of the name light up, as if typed right.
+        assert_eq!(hits[0].name_hits, (0..9).collect::<Vec<_>>());
+        let n = names(&mut ix, "raport");
+        assert!(n.contains(&"report-2026-q3.pdf".to_string()), "{n:?}");
+        // Typed right, the same name scores more.
+        let typed = ix.search(&Query::parse("report"), 10);
+        let fixed = ix.search(&Query::parse("raport"), 10);
+        let score = |hits: &[Hit], n: &str| {
+            hits.iter()
+                .find(|h| ix.items()[h.idx].name == n)
+                .unwrap()
+                .score
+        };
+        assert_eq!(
+            score(&typed, "report-2026-q3.pdf"),
+            score(&fixed, "report-2026-q3.pdf") + TYPO_PENALTY
+        );
+        // Search syntax means exactly what it says; short words and two
+        // wrong letters are not forgiven.
+        assert!(names(&mut ix, "'raport").is_empty());
+        assert!(names(&mut ix, "slep").contains(&"Sleep".to_string()));
+        assert!(names(&mut ix, "slxp").is_empty());
+        assert!(names(&mut ix, "rapirx").is_empty());
+    }
+
+    #[test]
     fn command_prefix_only_returns_commands() {
         let mut ix = index();
         assert_eq!(names(&mut ix, "> sl"), vec!["Sleep"]);
@@ -605,6 +771,19 @@ mod tests {
             ix.frecency().top_keys(5, now_secs()),
             vec![found.target.to_string_lossy().into_owned()]
         );
+    }
+
+    #[test]
+    fn renamed_items_keep_their_history() {
+        let mut ix = index();
+        let from = std::path::PathBuf::from(p(&["work", "Starfall", "Reports"]));
+        let to = std::path::PathBuf::from(p(&["work", "Starfall", "Archive"]));
+        let k = ix.items().iter().position(|i| i.target == from).unwrap();
+        ix.record_open(k);
+        ix.renamed(&from, &to);
+        assert_eq!(ix.items()[k].name, "Archive");
+        assert_eq!(names(&mut ix, "archive"), vec!["Archive"]);
+        assert!(ix.boost_for(&ix.items()[k].clone()) > 0);
     }
 
     #[test]

@@ -5,6 +5,7 @@ edition.workspace = true
 description = "The whole-drive name index behind Pixie: compact in-memory store, live edits and per-keystroke search"
 
 [dependencies]
+pixie-core = { path = "../pixie-core" }
 nucleo-matcher = "0.3"
 rayon = "1"
 memchr = "2"

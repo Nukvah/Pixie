@@ -52,12 +52,20 @@ enum Shown {
     Nothing,
 }
 
-/// How a row is activated: Enter, Ctrl+Enter or Ctrl+C.
+/// How a row is activated: Enter, Shift+Enter, Ctrl+Enter or Ctrl+C.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
     Open,
+    Admin,
     Reveal,
     Copy,
+}
+
+/// F2: the query field holds a new name for this result.
+struct Renaming {
+    item: Item,
+    /// The query to go back to afterwards.
+    query: String,
 }
 
 #[derive(Clone, Debug)]
@@ -90,6 +98,8 @@ pub enum Message {
     Outside(Outside),
     /// The window was created: whether the system blurs its backdrop.
     Ready(bool),
+    /// Search again: a renamed file has reached the indexer by now.
+    Refresh,
 }
 
 #[derive(Clone, Debug)]
@@ -131,6 +141,10 @@ pub struct App {
     remote_pending: bool,
     /// Shown in the footer while the indexer is still reading drives.
     files_note: Option<String>,
+    /// Set while a result is being renamed.
+    renaming: Option<Renaming>,
+    /// Shown above the results until the query changes ("Renamed to …").
+    notice: Option<String>,
 
     // What the window shows.
     pub query: String,
@@ -160,6 +174,13 @@ pub struct App {
     pub theme_error: Option<String>,
     /// The system's apps use light colours.
     system_light: bool,
+}
+
+impl App {
+    /// A result is being renamed in the query field.
+    pub fn is_renaming(&self) -> bool {
+        self.renaming.is_some()
+    }
 }
 
 /// Messages from other threads reach the window through this channel.
@@ -288,6 +309,8 @@ fn boot(
         remote: Vec::new(),
         remote_pending: false,
         files_note: None,
+        renaming: None,
+        notice: None,
         query: String::new(),
         rows: Vec::new(),
         selected: 0,
@@ -368,8 +391,14 @@ fn outside() -> impl Stream<Item = Outside> {
 
 fn update(app: &mut App, msg: Message) -> Task<Message> {
     match msg {
+        Message::Edited(text) if app.renaming.is_some() => {
+            app.query = text;
+            app.status.clear();
+            resize(app)
+        }
         Message::Edited(text) => {
             app.query = text;
+            app.notice = None;
             app.selected = 0;
             app.show_actions = false;
             app.scroll = 0.0;
@@ -385,6 +414,7 @@ fn update(app: &mut App, msg: Message) -> Task<Message> {
                 Task::none()
             }
         }
+        Message::Clicked(_) if app.renaming.is_some() => Task::none(),
         Message::Clicked(row) => {
             app.selected = row;
             activate(app, row, Mode::Open)
@@ -446,6 +476,13 @@ fn update(app: &mut App, msg: Message) -> Task<Message> {
             app.blurred = blurred;
             Task::none()
         }
+        Message::Refresh => {
+            if !app.visible || app.renaming.is_some() {
+                return Task::none();
+            }
+            refresh(app);
+            resize(app)
+        }
         Message::Outside(Outside::Hotkey(id)) => {
             if Some(id) != app.hotkey.map(|h| h.id()) {
                 Task::none()
@@ -479,7 +516,15 @@ fn update(app: &mut App, msg: Message) -> Task<Message> {
 }
 
 fn on_key(app: &mut App, key: Key, mods: Modifiers) -> Task<Message> {
+    if app.renaming.is_some() {
+        return match key.as_ref() {
+            Key::Named(Named::Escape) => cancel_rename(app),
+            Key::Named(Named::Enter) => finish_rename(app),
+            _ => Task::none(),
+        };
+    }
     match key.as_ref() {
+        Key::Named(Named::F2) if !app.show_actions => start_rename(app, app.selected),
         Key::Named(Named::ArrowUp) => move_selection(app, -1),
         Key::Named(Named::ArrowDown) => move_selection(app, 1),
         Key::Named(Named::Tab) => {
@@ -496,6 +541,7 @@ fn on_key(app: &mut App, key: Key, mods: Modifiers) -> Task<Message> {
                 Task::batch([resize(app), focus_input()])
             } else if !app.query.is_empty() {
                 app.query.clear();
+                app.notice = None;
                 app.selected = 0;
                 app.scroll = 0.0;
                 refresh(app);
@@ -510,6 +556,8 @@ fn on_key(app: &mut App, key: Key, mods: Modifiers) -> Task<Message> {
             } else if !app.rows.is_empty() {
                 let mode = if mods.control() {
                     Mode::Reveal
+                } else if mods.shift() {
+                    Mode::Admin
                 } else {
                     Mode::Open
                 };
@@ -691,6 +739,8 @@ fn resize(app: &mut App) -> Task<Message> {
 }
 
 fn show(app: &mut App) -> Task<Message> {
+    drop_rename(app);
+    app.notice = None;
     let stale = app.hidden_at.is_none_or(|t| t.elapsed() > KEEP_QUERY);
     if stale {
         app.query.clear();
@@ -714,6 +764,7 @@ fn show(app: &mut App) -> Task<Message> {
 }
 
 fn hide(app: &mut App) -> Task<Message> {
+    drop_rename(app);
     app.visible = false;
     app.hidden_at = Some(Instant::now());
     window::set_mode(app.window, window::Mode::Hidden)
@@ -753,6 +804,9 @@ fn frecency_path() -> std::path::PathBuf {
 /// Runs the current query on the launcher's own index, asks the indexer
 /// for files, and fills the rows. File results join in when they arrive.
 fn refresh(app: &mut App) {
+    if app.renaming.is_some() {
+        return;
+    }
     let query = Query::parse(&app.query);
     app.local = match &query {
         Query::Calc(_) => Vec::new(),
@@ -845,6 +899,10 @@ fn merged(a: &App) -> Vec<Found> {
 
 /// Fills the rows from what is known now.
 fn render(a: &mut App) {
+    // The row being renamed stays as it is.
+    if a.renaming.is_some() {
+        return;
+    }
     let query = Query::parse(&a.query);
     let mut rows = Vec::new();
     let mut status = String::new();
@@ -919,6 +977,9 @@ fn render(a: &mut App) {
         }
         _ => String::new(),
     };
+    if status.is_empty() {
+        status = a.notice.clone().unwrap_or_default();
+    }
     if a.selected >= rows.len().max(1) {
         a.selected = 0;
     }
@@ -965,11 +1026,17 @@ fn run_action(app: &mut App, row: usize, act: usize) -> Task<Message> {
     let Some((Some(act), item)) = picked else {
         return Task::none();
     };
+    if act == actions::Act::Rename {
+        return start_rename(app, row);
+    }
     match actions::run(act, &item) {
         Ok(()) => {
             if matches!(
                 act,
-                actions::Act::Open | actions::Act::OpenWith | actions::Act::Reveal
+                actions::Act::Open
+                    | actions::Act::RunAsAdmin
+                    | actions::Act::OpenWith
+                    | actions::Act::Reveal
             ) {
                 remember(app, &item);
             }
@@ -1006,6 +1073,9 @@ fn activate(app: &mut App, row: usize, mode: Mode) -> Task<Message> {
             let item = &h.item;
             let r = match mode {
                 Mode::Reveal if has_path(item.kind) => actions::run(actions::Act::Reveal, item),
+                Mode::Admin if actions::can_run_as_admin(item) => {
+                    actions::run(actions::Act::RunAsAdmin, item)
+                }
                 Mode::Copy => actions::run(actions::Act::CopyPath, item),
                 _ => actions::open(item),
             };
@@ -1030,6 +1100,96 @@ fn activate(app: &mut App, row: usize, mode: Mode) -> Task<Message> {
             app.status = e;
             resize(app)
         }
+    }
+}
+
+/// F2 or "Rename" in the action panel: the query field takes the result's
+/// name, with the part before the extension selected.
+fn start_rename(app: &mut App, row: usize) -> Task<Message> {
+    let Shown::Hits(hits) = &app.shown else {
+        return Task::none();
+    };
+    let Some(item) = hits.get(row).map(|h| h.item.clone()) else {
+        return Task::none();
+    };
+    if !actions::can_rename(&item) {
+        return Task::none();
+    }
+    let Some(shown) = app.rows.get(row).cloned() else {
+        return Task::none();
+    };
+    let stem = match item.name.rfind('.') {
+        Some(dot) if dot > 0 && item.kind == ItemKind::File => item.name[..dot].chars().count(),
+        _ => item.name.chars().count(),
+    };
+    let query = std::mem::replace(&mut app.query, item.name.clone());
+    app.renaming = Some(Renaming { item, query });
+    app.show_actions = false;
+    app.rows = vec![shown];
+    app.selected = 0;
+    app.scroll = 0.0;
+    app.status.clear();
+    app.summary = "New name".into();
+    Task::batch([
+        resize(app),
+        scroll_to(0.0),
+        focus_input(),
+        operation::select_range(ui::INPUT, 0, stem),
+    ])
+}
+
+/// Enter while renaming.
+fn finish_rename(app: &mut App) -> Task<Message> {
+    let Some(r) = &app.renaming else {
+        return Task::none();
+    };
+    if app.query.trim() == r.item.name {
+        return cancel_rename(app);
+    }
+    match actions::rename(&r.item.target, &app.query) {
+        Ok(to) => {
+            let r = app.renaming.take().expect("renaming");
+            app.index.renamed(&r.item.target, &to);
+            if let Err(e) = app.index.frecency().save(&frecency_path()) {
+                eprintln!("pixie: could not save history: {e}");
+            }
+            let name = to
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            app.notice = Some(format!("Renamed to “{name}”"));
+            app.query = r.query;
+            app.selected = 0;
+            refresh(app);
+            // The indexer sees the change a moment later; search again then.
+            let later = Task::perform(
+                async { std::thread::sleep(Duration::from_millis(300)) },
+                |_| Message::Refresh,
+            );
+            Task::batch([resize(app), focus_input(), later])
+        }
+        Err(e) => {
+            app.status = e;
+            resize(app)
+        }
+    }
+}
+
+/// Esc while renaming: back to the search as it was.
+fn cancel_rename(app: &mut App) -> Task<Message> {
+    drop_rename(app);
+    refresh(app);
+    Task::batch([
+        resize(app),
+        focus_input(),
+        operation::move_cursor_to_end(ui::INPUT),
+    ])
+}
+
+fn drop_rename(app: &mut App) {
+    if let Some(r) = app.renaming.take() {
+        app.query = r.query;
+        app.status.clear();
     }
 }
 
