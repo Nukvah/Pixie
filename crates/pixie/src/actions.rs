@@ -30,6 +30,19 @@ pub fn take_settings_request() -> bool {
     SETTINGS.swap(false, Ordering::Relaxed)
 }
 
+/// Set by the "Update Pixie to …" command; the window installs the update.
+static UPDATE: AtomicBool = AtomicBool::new(false);
+
+/// True once after "Update Pixie to …" ran.
+pub fn take_update_request() -> bool {
+    UPDATE.swap(false, Ordering::Relaxed)
+}
+
+/// The name of the command that installs a downloaded update.
+pub fn update_command(version: &str) -> String {
+    format!("Update Pixie to {}", crate::update::short(version))
+}
+
 /// What the action panel (Tab) offers for a result.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Act {
@@ -279,6 +292,10 @@ fn run_command(name: &str) -> Result<(), String> {
     }
     if name == "Pixie Settings" {
         SETTINGS.store(true, Ordering::Relaxed);
+        return Ok(());
+    }
+    if name.starts_with("Update Pixie to ") {
+        UPDATE.store(true, Ordering::Relaxed);
         return Ok(());
     }
     #[cfg(windows)]

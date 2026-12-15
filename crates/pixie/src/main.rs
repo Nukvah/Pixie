@@ -8,11 +8,13 @@ mod autostart;
 mod config;
 mod files;
 mod hotkey;
+mod instance;
 mod settings;
 mod sources;
 mod theme;
 mod tray;
 mod ui;
+mod update;
 
 use std::sync::{mpsc, Mutex};
 use std::time::{Duration, Instant};
@@ -100,6 +102,13 @@ pub enum Message {
     Ready(bool),
     /// Search again: a renamed file has reached the indexer by now.
     Refresh,
+    /// Settings: look for a new version now.
+    CheckUpdates,
+    /// Settings or the "Update Pixie to …" command: install the downloaded
+    /// update.
+    InstallUpdate,
+    /// Settings: look for updates daily, on or off.
+    ToggleUpdates(bool),
 }
 
 #[derive(Clone, Debug)]
@@ -109,6 +118,10 @@ pub enum Outside {
     Scanned(Vec<Item>),
     ScanDone,
     Tray(tray::Pick),
+    /// `pixie --quit` asked this Pixie to quit (the installer does).
+    Quit,
+    /// The updater has news.
+    Update(update::State),
 }
 
 pub struct App {
@@ -174,6 +187,17 @@ pub struct App {
     pub theme_error: Option<String>,
     /// The system's apps use light colours.
     system_light: bool,
+
+    /// What the updater is doing.
+    pub update: update::State,
+    /// The background checker; only in an installed copy on Windows.
+    updater: Option<update::Updater>,
+    /// The Updates setting: look daily and download in the background.
+    pub updates_on: bool,
+    /// Installing the update didn't start (shown in Settings).
+    pub update_error: Option<String>,
+    /// Pixie was updated to this version just before this run.
+    updated_to: Option<String>,
 }
 
 impl App {
@@ -187,9 +211,22 @@ impl App {
 static OUTSIDE: Mutex<Option<UnboundedReceiver<Outside>>> = Mutex::new(None);
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // `pixie --quit`: close the running Pixie and wait until it has.
+    if std::env::args().any(|a| a == instance::QUIT) {
+        if instance::quit_running(15) {
+            return Ok(());
+        }
+        return Err("Pixie is still running".into());
+    }
     let cfg = config::load();
     let (tx, rx) = unbounded::<Outside>();
     *OUTSIDE.lock().unwrap() = Some(rx);
+    {
+        let tx = tx.clone();
+        instance::listen(move || {
+            let _ = tx.unbounded_send(Outside::Quit);
+        });
+    }
 
     // Started at sign-in: stay hidden until the hotkey.
     let background = std::env::args().any(|a| a == autostart::BACKGROUND);
@@ -279,6 +316,12 @@ fn boot(
             let _ = tx.unbounded_send(Outside::Files(answer));
         })
     };
+    let updater = update::supported().then(|| {
+        let tx = tx.clone();
+        update::Updater::start(cfg.updates, move |state| {
+            let _ = tx.unbounded_send(Outside::Update(state));
+        })
+    });
     if !indexer {
         let (scan_tx, scan_rx) = mpsc::channel();
         sources::scan_home(scan_tx, cfg.scan_limit);
@@ -330,6 +373,15 @@ fn boot(
         theme: cfg.theme,
         theme_error: None,
         system_light: theme::system_light().unwrap_or(false),
+        update: if updater.is_some() {
+            update::State::Idle
+        } else {
+            update::State::Unsupported
+        },
+        updater,
+        updates_on: cfg.updates,
+        update_error: None,
+        updated_to: update::just_updated(),
     };
     // Before the window exists, so its blur gets the right tint.
     ui::set_light(theme::is_light(app.theme, app.system_light));
@@ -504,6 +556,42 @@ fn update(app: &mut App, msg: Message) -> Task<Message> {
         Message::Outside(Outside::Tray(tray::Pick::Open)) => show(app),
         Message::Outside(Outside::Tray(tray::Pick::Settings)) => open_settings(app),
         Message::Outside(Outside::Tray(tray::Pick::Quit)) => iced::exit(),
+        Message::Outside(Outside::Quit) => iced::exit(),
+        Message::Outside(Outside::Update(state)) => {
+            if let update::State::Ready(r) = &state {
+                offer_update(app, &r.version);
+            }
+            // A failed background check keeps a downloaded update offered.
+            if matches!(state, update::State::Failed(_))
+                && matches!(app.update, update::State::Ready(_))
+            {
+                return Task::none();
+            }
+            app.update = state;
+            if app.visible && app.query.trim().is_empty() {
+                render(app);
+                return resize(app);
+            }
+            Task::none()
+        }
+        Message::CheckUpdates => {
+            app.update_error = None;
+            if let Some(u) = &app.updater {
+                u.check_now();
+            }
+            Task::none()
+        }
+        Message::InstallUpdate => install_update(app),
+        Message::ToggleUpdates(on) => {
+            app.updates_on = on;
+            app.update_error = config::save_updates(on)
+                .err()
+                .map(|e| format!("Works now, but couldn't be saved: {e}"));
+            if let Some(u) = &app.updater {
+                u.set_on(on);
+            }
+            Task::none()
+        }
         Message::Outside(Outside::ScanDone) => {
             app.scanning = false;
             if app.visible {
@@ -688,6 +776,51 @@ fn close_settings(app: &mut App) -> Task<Message> {
     }
 }
 
+/// A downloaded update becomes a command in the search bar: "Update Pixie
+/// to 1.1".
+fn offer_update(app: &mut App, version: &str) {
+    let name = actions::update_command(version);
+    if app.index.items().iter().any(|i| i.name == name) {
+        return;
+    }
+    app.index.extend(vec![Item::new(
+        &name,
+        "Restart Pixie with the new version",
+        "",
+        ItemKind::Command,
+    )]);
+}
+
+/// Runs the downloaded installer and quits, so it can replace Pixie; it
+/// starts the new version afterwards.
+fn install_update(app: &mut App) -> Task<Message> {
+    let update::State::Ready(ready) = &app.update else {
+        return Task::none();
+    };
+    match update::install(ready) {
+        Ok(()) => iced::exit(),
+        Err(e) => {
+            app.status = e.clone();
+            app.update_error = Some(e);
+            resize(app)
+        }
+    }
+}
+
+/// The line the empty search bar shows about updates, if any.
+fn update_line(app: &App) -> Option<String> {
+    match &app.update {
+        update::State::Ready(r) => Some(format!(
+            "Pixie {} is ready. Type “update” and press Enter to restart into it.",
+            update::short(&r.version)
+        )),
+        _ => app
+            .updated_to
+            .as_ref()
+            .map(|v| format!("Pixie was updated to {}.", update::short(v))),
+    }
+}
+
 fn move_selection(app: &mut App, delta: isize) -> Task<Message> {
     if app.show_actions {
         let last = app.actions.len().saturating_sub(1);
@@ -765,6 +898,8 @@ fn show(app: &mut App) -> Task<Message> {
 
 fn hide(app: &mut App) -> Task<Message> {
     drop_rename(app);
+    // "Updated to …" is said once.
+    app.updated_to = None;
     app.visible = false;
     app.hidden_at = Some(Instant::now());
     window::set_mode(app.window, window::Mode::Hidden)
@@ -969,6 +1104,11 @@ fn render(a: &mut App) {
         }
     };
 
+    if a.query.trim().is_empty() {
+        if let Some(line) = update_line(a) {
+            status = line;
+        }
+    }
     a.summary = match (&a.shown, a.scanning, &a.files_note) {
         (_, true, _) => format!("Indexing… {} items", group(a.index.len())),
         (_, _, Some(note)) => note.clone(),
@@ -1047,6 +1187,9 @@ fn run_action(app: &mut App, row: usize, act: usize) -> Task<Message> {
             if actions::take_settings_request() {
                 return open_settings(app);
             }
+            if actions::take_update_request() {
+                return install_update(app);
+            }
             if act == actions::Act::Trash {
                 app.status = format!("Moved {} to the Recycle Bin", item.name);
                 Task::batch([resize(app), focus_input()])
@@ -1093,6 +1236,9 @@ fn activate(app: &mut App, row: usize, mode: Mode) -> Task<Message> {
             }
             if actions::take_settings_request() {
                 return open_settings(app);
+            }
+            if actions::take_update_request() {
+                return install_update(app);
             }
             hide(app)
         }

@@ -11,6 +11,8 @@
 //! recent_files = on
 //! # Colours: dark, light, or system (follow Windows' app mode)
 //! theme = dark
+//! # Installed on Windows: look for new versions daily and download them (on or off)
+//! updates = on
 //! ```
 
 use std::path::PathBuf;
@@ -52,6 +54,8 @@ pub struct Config {
     /// Ask the indexer to favour files changed lately.
     pub recent_files: bool,
     pub theme: Theme,
+    /// Look for new versions and download them in the background.
+    pub updates: bool,
 }
 
 impl Default for Config {
@@ -63,6 +67,7 @@ impl Default for Config {
             scan_limit: 400_000,
             recent_files: true,
             theme: Theme::Dark,
+            updates: true,
         }
     }
 }
@@ -81,6 +86,11 @@ pub fn load() -> Config {
 /// Saves a new hotkey, keeping the rest of the file as it is.
 pub fn save_hotkey(hotkey: &str) -> std::io::Result<()> {
     save("hotkey", hotkey)
+}
+
+/// Saves whether to look for updates, keeping the rest of the file as it is.
+pub fn save_updates(on: bool) -> std::io::Result<()> {
+    save("updates", if on { "on" } else { "off" })
 }
 
 /// Saves the theme, keeping the rest of the file as it is.
@@ -120,6 +130,15 @@ fn with_setting(text: &str, key: &str, value: &str) -> String {
     out
 }
 
+/// `on` or `off`, and the usual other spellings.
+fn switch(v: &str) -> Option<bool> {
+    match v.to_ascii_lowercase().as_str() {
+        "on" | "true" | "yes" | "1" => Some(true),
+        "off" | "false" | "no" | "0" => Some(false),
+        _ => None,
+    }
+}
+
 pub fn parse(text: &str) -> Config {
     let mut c = Config::default();
     for line in text.lines() {
@@ -137,11 +156,16 @@ pub fn parse(text: &str) -> Config {
                     c.scan_limit = n;
                 }
             }
-            ("recent_files", v) => match v.to_ascii_lowercase().as_str() {
-                "on" | "true" | "yes" | "1" => c.recent_files = true,
-                "off" | "false" | "no" | "0" => c.recent_files = false,
-                _ => {}
-            },
+            ("recent_files", v) => {
+                if let Some(on) = switch(v) {
+                    c.recent_files = on;
+                }
+            }
+            ("updates", v) => {
+                if let Some(on) = switch(v) {
+                    c.updates = on;
+                }
+            }
             ("theme", v) => {
                 if let Some(t) = Theme::from_word(v) {
                     c.theme = t;
@@ -169,6 +193,8 @@ mod tests {
         assert!(!parse("recent_files = Off").recent_files);
         assert!(parse("recent_files = maybe").recent_files);
         assert_eq!(d.theme, Theme::Dark, "dark unless set");
+        assert!(d.updates, "on unless turned off");
+        assert!(!parse("updates = off").updates);
         assert_eq!(parse("theme = Light").theme, Theme::Light);
         assert_eq!(parse("theme = system").theme, Theme::System);
         assert_eq!(parse("theme = purple").theme, Theme::Dark);

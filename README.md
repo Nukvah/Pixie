@@ -29,6 +29,20 @@ Things you open often move to the top.
 
 When nothing matches, the last row searches the web.
 
+## Install (Windows)
+
+Download `Pixie-1.0.0-setup-x64.exe` from the
+[releases](https://github.com/Nukvah/Pixie/releases) and run it. It asks for
+administrator rights once, because it also installs the indexer service that
+makes whole-drive file search fast. Pixie goes in `C:\Program Files\Pixie`;
+uninstall it from Settings › Apps › Installed apps.
+
+Pixie looks for a new version once a day and downloads it in the background
+(about 3 MB). When one is ready, the search bar says so: type `update` and
+press Enter, or use **Restart to update** in Settings. Windows asks for
+administrator rights again, and Pixie comes back on the new version.
+Settings › Updates can turn this off. Details: [packaging/README.md](packaging/README.md).
+
 ## Build and run
 
 Needs Rust (stable). On Debian or Ubuntu also install
@@ -46,7 +60,7 @@ On Windows Pixie puts an icon in the notification area. Click it to open the
 search bar; right-click it for **Open Pixie**, **Settings…** and **Quit Pixie**.
 Typing `pixie settings` or `> quit` in the search bar does the same.
 
-Settings has two things, both saved as soon as you change them:
+Settings has these, all saved as soon as you change them:
 
 - **Hotkey.** Click **Change** and press the new keys, such as Ctrl+Alt+P.
   Hold Ctrl, Alt or Win with the key (F1 to F24 also work alone). If another
@@ -58,6 +72,12 @@ Settings has two things, both saved as soon as you change them:
   on Linux, `~/.config/autostart/pixie.desktop`). It starts hidden, with
   `--background`, and waits for the hotkey. It points at the `pixie.exe` you
   turned it on from, so turn it on from the copy you keep.
+- **Updates** (installed copy on Windows). The version, **Check now**,
+  **Restart to update** once a new version is downloaded, and whether to look
+  for updates daily.
+
+`pixie --quit` closes a running Pixie and waits until it has (the installer
+uses it).
 
 The hotkey is stored in `config.txt` in Pixie's config folder
 (`%APPDATA%\pixie` on Windows), which you can also edit by hand.
@@ -71,7 +91,8 @@ drive's change journal, so new, renamed and deleted files show up at once
 without rescanning. The launcher asks it on every keystroke over a local
 pipe; the launcher itself never runs as administrator.
 
-Install it once, from a terminal opened with **Run as administrator**:
+The installer sets it up. To install it by hand instead, from a terminal
+opened with **Run as administrator**:
 
 ```powershell
 cargo build --release -p pixie-indexer
@@ -135,6 +156,8 @@ hotkey = Alt+Space
 scan_limit = 400000
 # Put files you changed lately first (on or off)
 recent_files = on
+# Installed copy: look for new versions daily and download them (on or off)
+updates = on
 ```
 
 The hotkey takes names like `Ctrl+Space` or `Ctrl+Shift+K`. If another app

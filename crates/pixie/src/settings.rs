@@ -9,7 +9,7 @@ use crate::ui::{self, pal};
 use crate::{App, Message};
 
 const WIDTH: f32 = 500.0;
-const HEIGHT: f32 = 470.0;
+const HEIGHT: f32 = 620.0;
 
 pub fn window_settings() -> window::Settings {
     window::Settings {
@@ -84,13 +84,88 @@ pub fn view(app: &App) -> Element<'_, Message> {
             .into(),
     };
 
-    let start = checkbox(app.autostart)
-        .label(if cfg!(windows) {
+    let start = check_box(
+        app.autostart,
+        if cfg!(windows) {
             "Start Pixie when I sign in to Windows"
         } else {
             "Start Pixie when I sign in"
+        },
+        Message::ToggleAutostart,
+    );
+    let start_note: Element<'_, Message> = match &app.autostart_error {
+        Some(e) => text(e).size(12).color(p.danger).into(),
+        None => text("Pixie starts hidden and waits for the hotkey.")
+            .size(12)
+            .color(p.dim)
+            .into(),
+    };
+
+    let themes = row(Theme::ALL.map(|t| theme_button(t, t == app.theme))).spacing(6);
+    let theme_note: Element<'_, Message> = match &app.theme_error {
+        Some(e) => text(e).size(12).color(p.danger).into(),
+        None if app.theme == Theme::System => text(if cfg!(windows) {
+            "Light or dark, as Windows' app mode is set."
+        } else {
+            "Light or dark, as the system is set."
         })
-        .on_toggle(Message::ToggleAutostart)
+        .size(12)
+        .color(p.dim)
+        .into(),
+        None => text("For the search bar and this window.")
+            .size(12)
+            .color(p.dim)
+            .into(),
+    };
+    let updates = updates_section(app);
+
+    let body = column![
+        text("Settings").size(22).font(ui::BOLD),
+        space().height(6),
+        section("Hotkey"),
+        hotkey_row,
+        note,
+        space().height(4),
+        line(),
+        space().height(4),
+        section("Theme"),
+        themes,
+        theme_note,
+        space().height(4),
+        line(),
+        space().height(4),
+        section("Start-up"),
+        start,
+        start_note,
+        space().height(4),
+        line(),
+        space().height(4),
+        section("Updates"),
+        updates,
+        space::vertical(),
+        text("Changes are saved right away.")
+            .size(11)
+            .color(p.faint),
+    ]
+    .spacing(10)
+    .padding(24);
+
+    container(body)
+        .width(Fill)
+        .height(Fill)
+        .style(move |_| container::Style {
+            background: Some(Background::Color(p.window_bg)),
+            text_color: Some(p.text),
+            ..Default::default()
+        })
+        .into()
+}
+
+fn check_box(on: bool, label: &str, msg: fn(bool) -> Message) -> Element<'_, Message> {
+    let p = pal();
+    checkbox(on)
+        .label(label)
+        .on_toggle(msg)
         .text_size(14)
         .size(18)
         .spacing(10)
@@ -117,67 +192,75 @@ pub fn view(app: &App) -> Element<'_, Message> {
                 },
                 text_color: Some(p.text),
             }
-        });
-    let start_note: Element<'_, Message> = match &app.autostart_error {
-        Some(e) => text(e).size(12).color(p.danger).into(),
-        None => text("Pixie starts hidden and waits for the hotkey.")
-            .size(12)
-            .color(p.dim)
-            .into(),
-    };
-
-    let themes = row(Theme::ALL.map(|t| theme_button(t, t == app.theme))).spacing(6);
-    let theme_note: Element<'_, Message> = match &app.theme_error {
-        Some(e) => text(e).size(12).color(p.danger).into(),
-        None if app.theme == Theme::System => text(if cfg!(windows) {
-            "Light or dark, as Windows' app mode is set."
-        } else {
-            "Light or dark, as the system is set."
-        })
-        .size(12)
-        .color(p.dim)
-        .into(),
-        None => text("For the search bar and this window.")
-            .size(12)
-            .color(p.dim)
-            .into(),
-    };
-
-    let body = column![
-        text("Settings").size(22).font(ui::BOLD),
-        space().height(6),
-        section("Hotkey"),
-        hotkey_row,
-        note,
-        space().height(4),
-        line(),
-        space().height(4),
-        section("Theme"),
-        themes,
-        theme_note,
-        space().height(4),
-        line(),
-        space().height(4),
-        section("Start-up"),
-        start,
-        start_note,
-        space::vertical(),
-        text("Changes are saved right away.")
-            .size(11)
-            .color(p.faint),
-    ]
-    .spacing(10)
-    .padding(24);
-
-    container(body)
-        .width(Fill)
-        .height(Fill)
-        .style(move |_| container::Style {
-            background: Some(Background::Color(p.window_bg)),
-            text_color: Some(p.text),
-            ..Default::default()
         })
         .into()
+}
+
+/// The version, what the updater is doing, its buttons and the daily-check
+/// box.
+fn updates_section(app: &App) -> Element<'_, Message> {
+    use crate::update::{short, State, VERSION};
+    let p = pal();
+    let this = format!("Pixie {}", short(VERSION));
+    let (status, button): (String, Option<Element<'_, Message>>) = match &app.update {
+        State::Unsupported => (
+            format!("{this}. Updates come with the installed Pixie (the setup program)."),
+            None,
+        ),
+        State::Idle => (
+            format!("{this}."),
+            Some(push_button("Check now", Message::CheckUpdates, false)),
+        ),
+        State::Checking => (format!("{this}. Looking for a new version…"), None),
+        State::Downloading { version, percent } => (
+            format!("Downloading Pixie {}… {percent}%", short(version)),
+            None,
+        ),
+        State::Ready(r) => (
+            format!("Pixie {} is ready to install.", short(&r.version)),
+            Some(push_button(
+                "Restart to update",
+                Message::InstallUpdate,
+                true,
+            )),
+        ),
+        State::UpToDate => (
+            format!("{this} is the newest version."),
+            Some(push_button("Check now", Message::CheckUpdates, false)),
+        ),
+        State::Failed(e) => (
+            format!("{this}. Couldn't check for updates: {e}."),
+            Some(push_button("Try again", Message::CheckUpdates, false)),
+        ),
+    };
+    let mut top = row![text(status).size(14).color(p.text).width(Fill)]
+        .spacing(10)
+        .align_y(iced::Center);
+    if let Some(b) = button {
+        top = top.push(b);
+    }
+    let mut col = column![top].spacing(10);
+    if let State::Ready(r) = &app.update {
+        for n in r.notes.iter().take(4) {
+            col = col.push(text(format!("• {n}")).size(12).color(p.dim));
+        }
+    }
+    if app.update != State::Unsupported {
+        col = col.push(check_box(
+            app.updates_on,
+            "Look for updates daily and download them in the background",
+            Message::ToggleUpdates,
+        ));
+    }
+    let note: Element<'_, Message> = match &app.update_error {
+        Some(e) => text(e).size(12).color(p.danger).into(),
+        None if app.update == State::Unsupported => text("").size(1).into(),
+        None => text("Installing asks Windows for administrator rights once.")
+            .size(12)
+            .color(p.dim)
+            .into(),
+    };
+    col.push(note).into()
 }
 
 fn section(title: &str) -> Element<'_, Message> {
