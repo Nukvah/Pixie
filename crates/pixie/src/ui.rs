@@ -34,15 +34,15 @@ pub const FONT: Font = Font::with_name("Segoe UI");
 #[cfg(not(windows))]
 pub const FONT: Font = Font::DEFAULT;
 #[cfg(windows)]
-const MONO: Font = Font::with_name("Consolas");
+pub const MONO: Font = Font::with_name("Consolas");
 #[cfg(not(windows))]
-const MONO: Font = Font::MONOSPACE;
-const BOLD: Font = Font {
+pub const MONO: Font = Font::MONOSPACE;
+pub const BOLD: Font = Font {
     weight: font::Weight::Semibold,
     ..FONT
 };
 
-const fn rgba(c: u32) -> Color {
+pub const fn rgba(c: u32) -> Color {
     Color::from_rgba(
         ((c >> 24) & 0xff) as f32 / 255.0,
         ((c >> 16) & 0xff) as f32 / 255.0,
@@ -57,14 +57,14 @@ const PANEL: Color = rgba(0x1a1a22eb);
 const PANEL_BLURRED: Color = rgba(0x1a1a2299);
 const BORDER: Color = rgba(0xffffff17);
 pub const TEXT: Color = rgba(0xf4f4f8ff);
-const DIM: Color = rgba(0x9a9aabff);
-const FAINT: Color = rgba(0x8e8ea0ff);
-const ACCENT: Color = rgba(0xa99bffff);
+pub const DIM: Color = rgba(0x9a9aabff);
+pub const FAINT: Color = rgba(0x8e8ea0ff);
+pub const ACCENT: Color = rgba(0xa99bffff);
 const SELECTED: Color = rgba(0xa99bff26);
 const SELECTED_RING: Color = rgba(0xa99bff59);
 const HOVER: Color = rgba(0xffffff0a);
-const DANGER: Color = rgba(0xff9c8fff);
-const LINE: Color = rgba(0xffffff12);
+pub const DANGER: Color = rgba(0xff9c8fff);
+pub const LINE: Color = rgba(0xffffff12);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Segment {
@@ -244,7 +244,10 @@ pub fn window_height(app: &App) -> f32 {
     h
 }
 
-pub fn view(app: &App, _: window::Id) -> Element<'_, Message> {
+pub fn view(app: &App, id: window::Id) -> Element<'_, Message> {
+    if app.settings == Some(id) {
+        return crate::settings::view(app);
+    }
     let mut col = column![header(app)];
     if !app.rows.is_empty() || !app.status.is_empty() {
         col = col.push(line());

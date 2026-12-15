@@ -39,7 +39,28 @@ cargo run --release -p pixie
 ```
 
 Pixie opens once at start, then hides until you press the hotkey.
-Type `> quit` to stop it.
+
+## Tray icon and settings
+
+On Windows Pixie puts an icon in the notification area. Click it to open the
+search bar; right-click it for **Open Pixie**, **Settings…** and **Quit Pixie**.
+Typing `pixie settings` or `> quit` in the search bar does the same.
+
+Settings has two things, both saved as soon as you change them:
+
+- **Hotkey.** Click **Change** and press the new keys, such as Ctrl+Alt+P.
+  Hold Ctrl, Alt or Win with the key (F1 to F24 also work alone). If another
+  app already uses that combination, Pixie says so and keeps the old one.
+  **Reset** goes back to Alt+Space. If the hotkey isn't working at start,
+  Settings opens by itself so you can pick another.
+- **Start Pixie when I sign in.** Adds Pixie to your start-up apps (on
+  Windows, the `Pixie` value under `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`;
+  on Linux, `~/.config/autostart/pixie.desktop`). It starts hidden, with
+  `--background`, and waits for the hotkey. It points at the `pixie.exe` you
+  turned it on from, so turn it on from the copy you keep.
+
+The hotkey is stored in `config.txt` in Pixie's config folder
+(`%APPDATA%\pixie` on Windows), which you can also edit by hand.
 
 ## Whole-drive file search (Windows)
 

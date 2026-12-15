@@ -38,6 +38,39 @@ pub fn load() -> Config {
     parse(&text)
 }
 
+/// Saves a new hotkey, keeping the rest of the file as it is.
+pub fn save_hotkey(hotkey: &str) -> std::io::Result<()> {
+    let path = dir().join("config.txt");
+    let text = std::fs::read_to_string(&path).unwrap_or_default();
+    std::fs::create_dir_all(dir())?;
+    std::fs::write(path, with_setting(&text, "hotkey", hotkey))
+}
+
+/// The file's text with `key` set to `value`: the first line that sets it is
+/// replaced, other lines that set it are dropped, and a missing one is added.
+fn with_setting(text: &str, key: &str, value: &str) -> String {
+    let mut out = String::new();
+    let mut done = false;
+    for line in text.lines() {
+        let sets_key = !line.trim_start().starts_with('#')
+            && line.split_once('=').is_some_and(|(k, _)| k.trim() == key);
+        if sets_key {
+            if done {
+                continue;
+            }
+            done = true;
+            out.push_str(&format!("{key} = {value}"));
+        } else {
+            out.push_str(line);
+        }
+        out.push('\n');
+    }
+    if !done {
+        out.push_str(&format!("{key} = {value}\n"));
+    }
+    out
+}
+
 pub fn parse(text: &str) -> Config {
     let mut c = Config::default();
     for line in text.lines() {
@@ -73,5 +106,20 @@ mod tests {
         let d = parse("hotkey =\nscan_limit = lots");
         assert_eq!(d.hotkey, "Alt+Space");
         assert_eq!(d.scan_limit, 400_000);
+    }
+
+    #[test]
+    fn saving_a_setting_keeps_the_other_lines() {
+        let before = "# Key that summons Pixie\nhotkey = Alt+Space\nscan_limit = 1000\nhotkey=F2\n";
+        assert_eq!(
+            with_setting(before, "hotkey", "Ctrl+Shift+K"),
+            "# Key that summons Pixie\nhotkey = Ctrl+Shift+K\nscan_limit = 1000\n"
+        );
+        assert_eq!(with_setting("", "hotkey", "F9"), "hotkey = F9\n");
+        assert_eq!(
+            with_setting("# hotkey = F1", "hotkey", "F9"),
+            "# hotkey = F1\nhotkey = F9\n"
+        );
+        assert_eq!(parse(&with_setting("", "hotkey", "Win+K")).hotkey, "Win+K");
     }
 }

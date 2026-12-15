@@ -4,9 +4,13 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod actions;
+mod autostart;
 mod config;
 mod files;
+mod hotkey;
+mod settings;
 mod sources;
+mod tray;
 mod ui;
 
 use std::sync::{mpsc, Mutex};
@@ -16,7 +20,7 @@ use global_hotkey::hotkey::HotKey;
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
 use iced::futures::channel::mpsc::{unbounded, UnboundedReceiver, UnboundedSender};
 use iced::futures::{Stream, StreamExt};
-use iced::keyboard::{key::Named, Key, Modifiers};
+use iced::keyboard::{key::Named, key::Physical, Key, Modifiers};
 use iced::widget::operation;
 use iced::{event, window, Event, Size, Subscription, Task};
 use pixie_core::rank::Frecency;
@@ -59,14 +63,20 @@ pub enum Mode {
 pub enum Message {
     /// The query text changed.
     Edited(String),
-    Key(Key, Modifiers),
+    Key(window::Id, Key, Physical, Modifiers),
     /// A row was clicked.
     Clicked(usize),
     /// An entry of the action panel was clicked.
     ClickedAction(usize),
     Scrolled(f32),
-    Focused,
-    FocusLost,
+    Focused(window::Id),
+    FocusLost(window::Id),
+    CloseRequested(window::Id),
+    /// Settings: start listening for a new hotkey.
+    RecordHotkey,
+    CancelHotkey,
+    ResetHotkey,
+    ToggleAutostart(bool),
     /// From other threads: hotkey presses, file answers, scan batches.
     Outside(Outside),
     /// The window was created: whether the system blurs its backdrop.
@@ -79,6 +89,7 @@ pub enum Outside {
     Files(files::Answer),
     Scanned(Vec<Item>),
     ScanDone,
+    Tray(tray::Pick),
 }
 
 pub struct App {
@@ -91,8 +102,14 @@ pub struct App {
     /// send a "focus lost" before granting focus, which must not hide it.
     had_focus: bool,
     scanning: bool,
-    hotkey_label: String,
-    hotkey_id: Option<u32>,
+    /// Registers the global hotkey; lives as long as the app.
+    hotkeys: GlobalHotKeyManager,
+    /// The hotkey registered now.
+    hotkey: Option<HotKey>,
+    /// The hotkey as people read it, such as `Alt+Space`; empty when none
+    /// is registered.
+    pub hotkey_label: String,
+    tray: Option<tray::Tray>,
     /// File search through the indexer service.
     files: files::Remote,
     /// Number of the latest query sent to the indexer.
@@ -121,6 +138,14 @@ pub struct App {
     scroll: f32,
     /// Last height the window was given.
     height: f32,
+
+    // The Settings window, while it is open.
+    pub settings: Option<window::Id>,
+    /// Settings is waiting for the keys of a new hotkey.
+    pub recording: bool,
+    pub hotkey_note: Option<settings::Note>,
+    pub autostart: bool,
+    pub autostart_error: Option<String>,
 }
 
 /// Messages from other threads reach the window through this channel.
@@ -131,14 +156,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (tx, rx) = unbounded::<Outside>();
     *OUTSIDE.lock().unwrap() = Some(rx);
 
-    // The global hotkey. Registration fails cleanly if another app owns it.
-    let manager = GlobalHotKeyManager::new()?;
-    let hotkey: Option<HotKey> = cfg.hotkey.parse().ok();
-    let registered = match hotkey {
-        Some(h) => manager.register(h).map(|_| h).map_err(|e| e.to_string()),
-        None => Err(format!("“{}” is not a key Pixie understands", cfg.hotkey)),
-    };
-    let hotkey_id = registered.as_ref().ok().map(|h| h.id());
+    // Started at sign-in: stay hidden until the hotkey.
+    let background = std::env::args().any(|a| a == autostart::BACKGROUND);
     {
         let tx = tx.clone();
         GlobalHotKeyEvent::set_event_handler(Some(move |ev: GlobalHotKeyEvent| {
@@ -147,14 +166,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }));
     }
-    let hotkey_error = registered.err();
-    if let Some(e) = &hotkey_error {
-        eprintln!("pixie: hotkey not registered: {e}");
-    }
 
-    let boot = move || boot(&cfg, tx.clone(), hotkey_id, hotkey_error.clone());
+    let boot = move || boot(&cfg, tx.clone(), background);
     let result = iced::daemon(boot, update, ui::view)
-        .title(|_: &App, _| "Pixie".to_string())
+        .title(|app: &App, id| {
+            if app.settings == Some(id) {
+                "Pixie Settings".to_string()
+            } else {
+                "Pixie".to_string()
+            }
+        })
         .theme(|_: &App, _| iced::Theme::Dark)
         .style(|_: &App, _| iced::theme::Style {
             background_color: iced::Color::TRANSPARENT,
@@ -163,16 +184,41 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .default_font(ui::FONT)
         .subscription(subscription)
         .run();
-    drop(manager);
     Ok(result?)
 }
 
 fn boot(
     cfg: &config::Config,
     tx: UnboundedSender<Outside>,
-    hotkey_id: Option<u32>,
-    hotkey_error: Option<String>,
+    background: bool,
 ) -> (App, Task<Message>) {
+    // The global hotkey. Registration fails cleanly if another app owns it.
+    // Made here, on the thread that runs the window's message loop, which
+    // Windows delivers the hotkey to.
+    let hotkeys = GlobalHotKeyManager::new().expect("hotkey manager");
+    let registered = register(&hotkeys, &cfg.hotkey);
+    let hotkey_error = registered.as_ref().err().cloned();
+    if let Some(e) = &hotkey_error {
+        eprintln!("pixie: hotkey not registered: {e}");
+    }
+    let hotkey_label = if hotkey_error.is_some() {
+        String::new()
+    } else {
+        cfg.hotkey.clone()
+    };
+    let tray = {
+        let tx = tx.clone();
+        match tray::Tray::new(&hotkey_label, move |pick| {
+            let _ = tx.unbounded_send(Outside::Tray(pick));
+        }) {
+            Ok(t) => Some(t),
+            Err(e) => {
+                eprintln!("pixie: no tray icon: {e}");
+                None
+            }
+        }
+    };
+
     let mut items = sources::apps();
     items.extend(sources::settings());
     items.extend(sources::commands());
@@ -211,12 +257,10 @@ fn boot(
         visible: false,
         had_focus: false,
         scanning: !indexer,
-        hotkey_label: if hotkey_error.is_some() {
-            String::new()
-        } else {
-            cfg.hotkey.clone()
-        },
-        hotkey_id,
+        hotkeys,
+        hotkey: registered.ok(),
+        hotkey_label,
+        tray,
         files: remote,
         gen: 0,
         local: Vec::new(),
@@ -234,33 +278,59 @@ fn boot(
         blurred: false,
         scroll: 0.0,
         height: 0.0,
+        settings: None,
+        recording: false,
+        hotkey_note: None,
+        autostart: autostart::enabled(),
+        autostart_error: None,
     };
 
-    // Show once at start, so a first run says how to summon Pixie.
-    let show = show(&mut app);
-    if let Some(e) = hotkey_error {
-        app.status = format!(
-            "The hotkey isn't working: {e}. Pick another one in {}.",
-            config::dir().join("config.txt").display()
-        );
-    }
+    // Show once at start, so a first run says how to summon Pixie; when
+    // started at sign-in, wait for the hotkey instead. Without a working
+    // hotkey, open Settings so one can be picked.
     let setup = window::run(id, ui::setup_window).map(Message::Ready);
-    let task = open.discard().chain(setup).chain(show);
+    let mut task = open.discard().chain(setup);
+    if let Some(e) = hotkey_error {
+        app.hotkey_note = Some(settings::Note::Error(format!(
+            "“{}” isn't working: {e}. Pick another one.",
+            cfg.hotkey
+        )));
+        task = task.chain(open_settings(&mut app));
+    } else if !background {
+        task = task.chain(show(&mut app));
+    }
     (app, task)
 }
 
 fn subscription(_: &App) -> Subscription<Message> {
     Subscription::batch([
         Subscription::run(outside).map(Message::Outside),
-        event::listen_with(|event, _status, _id| match event {
-            Event::Keyboard(iced::keyboard::Event::KeyPressed { key, modifiers, .. }) => {
-                Some(Message::Key(key, modifiers))
-            }
-            Event::Window(window::Event::Focused) => Some(Message::Focused),
-            Event::Window(window::Event::Unfocused) => Some(Message::FocusLost),
+        event::listen_with(|event, _status, id| match event {
+            Event::Keyboard(iced::keyboard::Event::KeyPressed {
+                key,
+                physical_key,
+                modifiers,
+                ..
+            }) => Some(Message::Key(id, key, physical_key, modifiers)),
+            Event::Window(window::Event::Focused) => Some(Message::Focused(id)),
+            Event::Window(window::Event::Unfocused) => Some(Message::FocusLost(id)),
+            Event::Window(window::Event::CloseRequested) => Some(Message::CloseRequested(id)),
             _ => None,
         }),
     ])
+}
+
+/// Registers a hotkey written as text, such as `Alt+Space`.
+fn register(hotkeys: &GlobalHotKeyManager, text: &str) -> Result<HotKey, String> {
+    let Some(h) = hotkey::parse(text) else {
+        return Err(format!("“{text}” is not a key Pixie understands"));
+    };
+    hotkeys.register(h).map(|_| h).map_err(|e| match e {
+        global_hotkey::Error::AlreadyRegistered(_) => {
+            format!("another app already uses {text}")
+        }
+        e => e.to_string(),
+    })
 }
 
 fn outside() -> impl Stream<Item = Outside> {
@@ -278,7 +348,15 @@ fn update(app: &mut App, msg: Message) -> Task<Message> {
             refresh(app);
             Task::batch([resize(app), scroll_to(0.0)])
         }
-        Message::Key(key, mods) => on_key(app, key, mods),
+        Message::Key(id, key, physical, mods) => {
+            if id == app.window {
+                on_key(app, key, mods)
+            } else if Some(id) == app.settings {
+                on_settings_key(app, key, physical, mods)
+            } else {
+                Task::none()
+            }
+        }
         Message::Clicked(row) => {
             app.selected = row;
             activate(app, row, Mode::Open)
@@ -288,18 +366,46 @@ fn update(app: &mut App, msg: Message) -> Task<Message> {
             app.scroll = y;
             Task::none()
         }
-        Message::Focused => {
+        Message::Focused(id) if id == app.window => {
             app.had_focus = true;
             Task::none()
         }
-        Message::FocusLost if app.visible && app.had_focus => hide(app),
-        Message::FocusLost => Task::none(),
+        Message::FocusLost(id) if id == app.window && app.visible && app.had_focus => hide(app),
+        Message::Focused(_) | Message::FocusLost(_) => Task::none(),
+        Message::CloseRequested(id) if Some(id) == app.settings => close_settings(app),
+        Message::CloseRequested(_) => Task::none(),
+        Message::RecordHotkey => {
+            // Free the current hotkey, so pressing it again can be recorded
+            // instead of opening the search bar.
+            if let Some(h) = app.hotkey {
+                let _ = app.hotkeys.unregister(h);
+            }
+            app.recording = true;
+            app.hotkey_note = None;
+            Task::none()
+        }
+        Message::CancelHotkey => {
+            stop_recording(app);
+            Task::none()
+        }
+        Message::ResetHotkey => {
+            set_hotkey(app, &config::Config::default().hotkey);
+            Task::none()
+        }
+        Message::ToggleAutostart(on) => {
+            match autostart::set(on) {
+                Ok(()) => app.autostart_error = None,
+                Err(e) => app.autostart_error = Some(format!("Couldn't change that: {e}")),
+            }
+            app.autostart = autostart::enabled();
+            Task::none()
+        }
         Message::Ready(blurred) => {
             app.blurred = blurred;
             Task::none()
         }
         Message::Outside(Outside::Hotkey(id)) => {
-            if Some(id) != app.hotkey_id {
+            if Some(id) != app.hotkey.map(|h| h.id()) {
                 Task::none()
             } else if app.visible {
                 hide(app)
@@ -316,6 +422,9 @@ fn update(app: &mut App, msg: Message) -> Task<Message> {
             }
             Task::none()
         }
+        Message::Outside(Outside::Tray(tray::Pick::Open)) => show(app),
+        Message::Outside(Outside::Tray(tray::Pick::Settings)) => open_settings(app),
+        Message::Outside(Outside::Tray(tray::Pick::Quit)) => iced::exit(),
         Message::Outside(Outside::ScanDone) => {
             app.scanning = false;
             if app.visible {
@@ -377,6 +486,114 @@ fn on_key(app: &mut App, key: Key, mods: Modifiers) -> Task<Message> {
             }
         }
         _ => Task::none(),
+    }
+}
+
+/// A key pressed in the Settings window.
+fn on_settings_key(app: &mut App, key: Key, physical: Physical, mods: Modifiers) -> Task<Message> {
+    if !app.recording {
+        return if key == Key::Named(Named::Escape) {
+            close_settings(app)
+        } else {
+            Task::none()
+        };
+    }
+    if key == Key::Named(Named::Escape) && mods.is_empty() {
+        stop_recording(app);
+        return Task::none();
+    }
+    match hotkey::from_press(&physical, mods) {
+        hotkey::Pressed::Modifier => {}
+        hotkey::Pressed::Rejected(why) => {
+            app.hotkey_note = Some(settings::Note::Error(why.into()));
+        }
+        hotkey::Pressed::Hotkey(text) => set_hotkey(app, &text),
+    }
+    Task::none()
+}
+
+/// Registers, saves and shows a new hotkey. If it can't be registered, the
+/// old one stays and Settings keeps listening.
+fn set_hotkey(app: &mut App, text: &str) {
+    if let Some(h) = app.hotkey {
+        let _ = app.hotkeys.unregister(h);
+    }
+    match register(&app.hotkeys, text) {
+        Ok(h) => {
+            app.hotkey = Some(h);
+            app.hotkey_label = text.to_string();
+            app.recording = false;
+            app.hotkey_note = Some(match config::save_hotkey(text) {
+                Ok(()) => {
+                    settings::Note::Info(format!("Saved. Press {text} in any app to open Pixie."))
+                }
+                Err(e) => settings::Note::Error(format!("Works now, but couldn't be saved: {e}")),
+            });
+            if let Some(t) = &app.tray {
+                t.set_hotkey(text);
+            }
+        }
+        Err(e) => {
+            app.hotkey_note = Some(settings::Note::Error(format!(
+                "{}. Try another one.",
+                capitalise(&e)
+            )));
+            if app.recording {
+                // Keep listening; the old hotkey comes back on Cancel.
+                return;
+            }
+            restore_hotkey(app);
+        }
+    }
+}
+
+/// Stops listening for a new hotkey and brings the old one back.
+fn stop_recording(app: &mut App) {
+    if app.recording {
+        app.recording = false;
+        restore_hotkey(app);
+    }
+}
+
+fn restore_hotkey(app: &mut App) {
+    match register(&app.hotkeys, &app.hotkey_label) {
+        Ok(h) => app.hotkey = Some(h),
+        Err(_) => {
+            app.hotkey = None;
+            app.hotkey_label.clear();
+        }
+    }
+}
+
+fn capitalise(s: &str) -> String {
+    let mut c = s.chars();
+    match c.next() {
+        Some(f) => f.to_uppercase().chain(c).collect(),
+        None => String::new(),
+    }
+}
+
+fn open_settings(app: &mut App) -> Task<Message> {
+    let mut task = Task::none();
+    if app.visible {
+        task = hide(app);
+    }
+    if let Some(id) = app.settings {
+        return task.chain(window::gain_focus(id));
+    }
+    app.autostart = autostart::enabled();
+    app.autostart_error = None;
+    let (id, open) = window::open(settings::window_settings());
+    app.settings = Some(id);
+    task.chain(open.discard()).chain(window::gain_focus(id))
+}
+
+fn close_settings(app: &mut App) -> Task<Message> {
+    stop_recording(app);
+    app.hotkey_note = None;
+    match app.settings.take() {
+        Some(id) => window::close(id),
+        None => Task::none(),
     }
 }
 
@@ -716,6 +933,9 @@ fn run_action(app: &mut App, row: usize, act: usize) -> Task<Message> {
             if actions::quit_requested() {
                 return iced::exit();
             }
+            if actions::take_settings_request() {
+                return open_settings(app);
+            }
             if act == actions::Act::Trash {
                 app.status = format!("Moved {} to the Recycle Bin", item.name);
                 Task::batch([resize(app), focus_input()])
@@ -756,6 +976,9 @@ fn activate(app: &mut App, row: usize, mode: Mode) -> Task<Message> {
             }
             if actions::quit_requested() {
                 return iced::exit();
+            }
+            if actions::take_settings_request() {
+                return open_settings(app);
             }
             hide(app)
         }

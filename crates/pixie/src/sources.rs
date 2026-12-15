@@ -22,6 +22,7 @@ pub fn commands() -> Vec<Item> {
         c("Restart", "Restart the computer now"),
         c("Shut down", "Turn the computer off now"),
         c("Sign out", "Sign out and close all apps"),
+        c("Pixie Settings", "Change the hotkey and start-up"),
         c("Quit Pixie", "Stop Pixie until you start it again"),
     ]
 }
