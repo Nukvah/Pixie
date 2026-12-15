@@ -1,7 +1,8 @@
 //! Fuzzy matching and ranking.
 //!
 //! Each entry is matched on its name first. If the name alone does not
-//! contain the query, it is matched on its full path instead, so that
+//! contain the query, or contains it only weakly (a word's letters spread
+//! thin across it), it is matched on its full path instead, so that
 //! `dwnld rpt` still finds `Downloads/report.pdf`, at a lower score.
 //! Only files and folders fall back to the path; for apps and commands the
 //! location is a description, and matching it would only add noise.
@@ -12,6 +13,7 @@ use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
+use nucleo_matcher::Utf32Str as Hay;
 use nucleo_matcher::{Config, Matcher, Utf32Str};
 
 use crate::item::{Item, ItemKind};
@@ -45,6 +47,11 @@ type Filter = Box<dyn Fn(&Item) -> bool>;
 const SEP: char = std::path::MAIN_SEPARATOR;
 /// Bonus for matching in the name rather than only in the path.
 const NAME_BONUS: u32 = 40;
+/// A word scoring below this many points per letter matched with its
+/// letters spread thin. (A letter matched alone scores 16; runs and word
+/// starts add more.) pixie-index uses the same rule.
+const WEAK_PER_LETTER: u32 = 18;
+const WEAK_PENALTY: u32 = 60;
 
 impl Index {
     pub fn new(items: Vec<Item>) -> Self {
@@ -144,25 +151,36 @@ impl Index {
             if !keep(item) {
                 continue;
             }
-            let (raw, by_name) = if text.is_empty() {
-                (0, true)
-            } else if let Some(s) = pattern.score(
-                Utf32Str::new(&item.name, &mut self.buf),
-                &mut self.name_matcher,
-            ) {
-                (s + NAME_BONUS + start_bonus(&item.name, &first_word), true)
-            } else if let Some(s) = matches!(item.kind, ItemKind::File | ItemKind::Folder)
-                .then(|| {
-                    pattern.score(
-                        Utf32Str::new(&self.full[idx], &mut self.buf),
-                        &mut self.path_matcher,
-                    )
-                })
-                .flatten()
-            {
-                (s, false)
+            let by_name = if text.is_empty() {
+                Some((0, false))
             } else {
-                continue;
+                score_words(
+                    &pattern,
+                    Utf32Str::new(&item.name, &mut self.buf),
+                    &mut self.name_matcher,
+                )
+                .map(|(s, weak)| {
+                    let s = s + NAME_BONUS + start_bonus(&item.name, &first_word);
+                    (if weak { s - WEAK_PENALTY.min(s) } else { s }, weak)
+                })
+            };
+            let by_path = || {
+                pattern.score(
+                    Utf32Str::new(&self.full[idx], &mut self.buf),
+                    &mut self.path_matcher,
+                )
+            };
+            let has_path = matches!(item.kind, ItemKind::File | ItemKind::Folder);
+            let (raw, by_name) = match by_name {
+                Some((s, false)) => (s, true),
+                Some((s, true)) => match has_path.then(by_path).flatten() {
+                    Some(p) if p > s => (p, false),
+                    _ => (s, true),
+                },
+                None => match has_path.then(by_path).flatten() {
+                    Some(p) => (p, false),
+                    None => continue,
+                },
             };
             let score = raw + item.kind.boost() + self.frecency_boost(item, now)
                 - depth_penalty(&item.location).min(raw + item.kind.boost());
@@ -246,6 +264,20 @@ impl Index {
             location_hits,
         }
     }
+}
+
+/// The fuzzy score of every word, summed, and whether any word matched
+/// weakly. `None` when a word does not match.
+fn score_words(pattern: &Pattern, hay: Hay<'_>, m: &mut Matcher) -> Option<(u32, bool)> {
+    let mut total = 0;
+    let mut weak = false;
+    for atom in &pattern.atoms {
+        let s = atom.score(hay, m)? as u32;
+        let letters = atom.needle_text().len() as u32;
+        weak |= s < letters * WEAK_PER_LETTER;
+        total += s;
+    }
+    Some((total, weak))
 }
 
 /// Typing the start of a name, or of a word in it, should beat letters
@@ -483,6 +515,19 @@ mod tests {
             "path letters are highlighted"
         );
         assert!(!top.name_hits.is_empty(), "name letters are highlighted");
+    }
+
+    #[test]
+    fn thin_name_matches_lose_to_the_folder_they_abbreviate() {
+        let mut ix = index();
+        ix.extend([Item::new(
+            "RedpWinStelHelperd.dll",
+            p(&["sys"]),
+            p(&["sys", "RedpWinStelHelperd.dll"]),
+            ItemKind::File,
+        )]);
+        let n = names(&mut ix, "dwnld rpt");
+        assert_eq!(n[0], "report-2026-q3.pdf", "{n:?}");
     }
 
     #[test]
