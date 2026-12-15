@@ -10,6 +10,7 @@ mod files;
 mod hotkey;
 mod settings;
 mod sources;
+mod theme;
 mod tray;
 mod ui;
 
@@ -77,6 +78,12 @@ pub enum Message {
     CancelHotkey,
     ResetHotkey,
     ToggleAutostart(bool),
+    /// Settings: a theme was picked.
+    PickTheme(config::Theme),
+    /// The system switched between light and dark (reported by iced; on
+    /// Windows the registry is read instead).
+    #[cfg(not(windows))]
+    SystemTheme(iced::theme::Mode),
     /// From other threads: hotkey presses, file answers, scan batches.
     Outside(Outside),
     /// The window was created: whether the system blurs its backdrop.
@@ -146,6 +153,11 @@ pub struct App {
     pub hotkey_note: Option<settings::Note>,
     pub autostart: bool,
     pub autostart_error: Option<String>,
+    /// The Theme setting.
+    pub theme: config::Theme,
+    pub theme_error: Option<String>,
+    /// The system's apps use light colours.
+    system_light: bool,
 }
 
 /// Messages from other threads reach the window through this channel.
@@ -176,10 +188,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 "Pixie".to_string()
             }
         })
-        .theme(|_: &App, _| iced::Theme::Dark)
+        // Also sets the Settings window's title bar to light or dark.
+        .theme(|_: &App, _| {
+            if ui::is_light() {
+                iced::Theme::Light
+            } else {
+                iced::Theme::Dark
+            }
+        })
         .style(|_: &App, _| iced::theme::Style {
             background_color: iced::Color::TRANSPARENT,
-            text_color: ui::TEXT,
+            text_color: ui::pal().text,
         })
         .default_font(ui::FONT)
         .subscription(subscription)
@@ -283,7 +302,12 @@ fn boot(
         hotkey_note: None,
         autostart: autostart::enabled(),
         autostart_error: None,
+        theme: cfg.theme,
+        theme_error: None,
+        system_light: theme::system_light().unwrap_or(false),
     };
+    // Before the window exists, so its blur gets the right tint.
+    ui::set_light(theme::is_light(app.theme, app.system_light));
 
     // Show once at start, so a first run says how to summon Pixie; when
     // started at sign-in, wait for the hotkey instead. Without a working
@@ -317,6 +341,8 @@ fn subscription(_: &App) -> Subscription<Message> {
             Event::Window(window::Event::CloseRequested) => Some(Message::CloseRequested(id)),
             _ => None,
         }),
+        #[cfg(not(windows))]
+        iced::system::theme_changes().map(Message::SystemTheme),
     ])
 }
 
@@ -370,6 +396,7 @@ fn update(app: &mut App, msg: Message) -> Task<Message> {
             app.had_focus = true;
             Task::none()
         }
+        Message::Focused(id) if Some(id) == app.settings => theme::refresh(app),
         Message::FocusLost(id) if id == app.window && app.visible && app.had_focus => hide(app),
         Message::Focused(_) | Message::FocusLost(_) => Task::none(),
         Message::CloseRequested(id) if Some(id) == app.settings => close_settings(app),
@@ -399,6 +426,18 @@ fn update(app: &mut App, msg: Message) -> Task<Message> {
             }
             app.autostart = autostart::enabled();
             Task::none()
+        }
+        Message::PickTheme(t) => {
+            app.theme = t;
+            app.theme_error = config::save_theme(t)
+                .err()
+                .map(|e| format!("Works now, but couldn't be saved: {e}"));
+            theme::refresh(app)
+        }
+        #[cfg(not(windows))]
+        Message::SystemTheme(mode) => {
+            app.system_light = mode == iced::theme::Mode::Light;
+            theme::apply(app)
         }
         Message::Ready(blurred) => {
             app.blurred = blurred;
@@ -583,6 +622,7 @@ fn open_settings(app: &mut App) -> Task<Message> {
     }
     app.autostart = autostart::enabled();
     app.autostart_error = None;
+    app.theme_error = None;
     let (id, open) = window::open(settings::window_settings());
     app.settings = Some(id);
     task.chain(open.discard()).chain(window::gain_focus(id))
@@ -658,8 +698,9 @@ fn show(app: &mut App) -> Task<Message> {
     app.had_focus = false;
     app.scroll = 0.0;
     refresh(app);
+    let retint = theme::refresh(app);
     let id = app.window;
-    Task::batch([resize(app), scroll_to(0.0)])
+    Task::batch([retint, resize(app), scroll_to(0.0)])
         .chain(window::set_mode(id, window::Mode::Windowed))
         .chain(place(app))
         .chain(window::gain_focus(id))

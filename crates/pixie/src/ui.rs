@@ -7,6 +7,7 @@
 //! corners and shadow; elsewhere the panel is drawn opaque.
 
 use std::cell::RefCell;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use iced::widget::text::Span;
 use iced::widget::{
@@ -51,20 +52,153 @@ pub const fn rgba(c: u32) -> Color {
     )
 }
 
-/// The panel when nothing blurs the backdrop.
-const PANEL: Color = rgba(0x1a1a22eb);
-/// The panel over the system's blur: a tint, so the blur shows through.
-const PANEL_BLURRED: Color = rgba(0x1a1a2299);
-const BORDER: Color = rgba(0xffffff17);
-pub const TEXT: Color = rgba(0xf4f4f8ff);
-pub const DIM: Color = rgba(0x9a9aabff);
-pub const FAINT: Color = rgba(0x8e8ea0ff);
-pub const ACCENT: Color = rgba(0xa99bffff);
-const SELECTED: Color = rgba(0xa99bff26);
-const SELECTED_RING: Color = rgba(0xa99bff59);
-const HOVER: Color = rgba(0xffffff0a);
-pub const DANGER: Color = rgba(0xff9c8fff);
-pub const LINE: Color = rgba(0xffffff12);
+/// Every colour Pixie draws with, for one theme. Icon strokes are written
+/// as hex because the icons are SVG documents.
+pub struct Palette {
+    /// The panel when nothing blurs the backdrop.
+    pub panel: Color,
+    /// The panel over the system's blur: a tint, so the blur shows through.
+    pub panel_blurred: Color,
+    /// Tint Windows mixes into the acrylic blur (red, green, blue, alpha).
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub acrylic: (u8, u8, u8, u8),
+    pub border: Color,
+    pub text: Color,
+    pub dim: Color,
+    pub faint: Color,
+    pub accent: Color,
+    pub accent_svg: &'static str,
+    pub selected: Color,
+    pub selected_ring: Color,
+    pub hover: Color,
+    pub selection: Color,
+    pub danger: Color,
+    pub line: Color,
+    pub kbd_text: Color,
+    pub kbd_bg: Color,
+    pub hint: Color,
+    pub badge_text: Color,
+    pub badge_bg: Color,
+    pub footer_bg: Color,
+    /// Icon tile background and stroke: apps, settings, folders, files, and
+    /// the rest (commands, sums, web search).
+    pub kinds: [(Color, &'static str); 5],
+    /// The Settings window.
+    pub window_bg: Color,
+    pub field_bg: Color,
+    pub field_border: Color,
+    pub field_border_active: Color,
+    pub control: Color,
+    pub control_hover: Color,
+    pub control_border: Color,
+    pub primary: Color,
+    pub primary_hover: Color,
+    /// Text on a primary button or a ticked box.
+    pub on_primary: Color,
+}
+
+pub const DARK: Palette = Palette {
+    panel: rgba(0x1a1a22eb),
+    panel_blurred: rgba(0x1a1a2299),
+    acrylic: (26, 26, 34, 96),
+    border: rgba(0xffffff17),
+    text: rgba(0xf4f4f8ff),
+    dim: rgba(0x9a9aabff),
+    faint: rgba(0x8e8ea0ff),
+    accent: rgba(0xa99bffff),
+    accent_svg: "#a99bff",
+    selected: rgba(0xa99bff26),
+    selected_ring: rgba(0xa99bff59),
+    hover: rgba(0xffffff0a),
+    selection: rgba(0xa99bff55),
+    danger: rgba(0xff9c8fff),
+    line: rgba(0xffffff12),
+    kbd_text: rgba(0xdadae4ff),
+    kbd_bg: rgba(0xffffff14),
+    hint: rgba(0xa4a4b4ff),
+    badge_text: rgba(0xc9c9d6ff),
+    badge_bg: rgba(0xffffff0f),
+    footer_bg: rgba(0xffffff05),
+    kinds: [
+        (rgba(0xa99bff29), "#a99bff"),
+        (rgba(0x6fc3ff24), "#8fd0ff"),
+        (rgba(0x7ee0b524), "#8be6bd"),
+        (rgba(0xffb86b24), "#ffc285"),
+        (rgba(0xffffff12), "#c9c9d6"),
+    ],
+    window_bg: rgba(0x1c1c24ff),
+    field_bg: rgba(0xffffff0d),
+    field_border: rgba(0xffffff1a),
+    field_border_active: rgba(0xa99bff99),
+    control: rgba(0xffffff12),
+    control_hover: rgba(0xffffff1f),
+    control_border: rgba(0xffffff33),
+    primary: rgba(0x7c6cf0ff),
+    primary_hover: rgba(0x8b7cf6ff),
+    on_primary: rgba(0xf4f4f8ff),
+};
+
+pub const LIGHT: Palette = Palette {
+    panel: rgba(0xf8f8fbf2),
+    panel_blurred: rgba(0xf9f9fcc7),
+    acrylic: (243, 243, 248, 140),
+    border: rgba(0x0000001f),
+    text: rgba(0x1c1c26ff),
+    dim: rgba(0x5d5d6eff),
+    faint: rgba(0x6c6c7eff),
+    accent: rgba(0x6248e0ff),
+    accent_svg: "#6248e0",
+    selected: rgba(0x6248e01c),
+    selected_ring: rgba(0x6248e04d),
+    hover: rgba(0x0000000a),
+    selection: rgba(0x6248e040),
+    danger: rgba(0xc2392aff),
+    line: rgba(0x00000014),
+    kbd_text: rgba(0x3b3b4aff),
+    kbd_bg: rgba(0x0000000f),
+    hint: rgba(0x5d5d6eff),
+    badge_text: rgba(0x4a4a5aff),
+    badge_bg: rgba(0x0000000d),
+    footer_bg: rgba(0x00000006),
+    kinds: [
+        (rgba(0x6248e01f), "#6248e0"),
+        (rgba(0x1c7fd01f), "#1a72bd"),
+        (rgba(0x1a9a6a1f), "#16805a"),
+        (rgba(0xe07a1a24), "#b35c0c"),
+        (rgba(0x0000000d), "#5d5d6e"),
+    ],
+    window_bg: rgba(0xf6f6f9ff),
+    field_bg: rgba(0xffffffff),
+    field_border: rgba(0x00000024),
+    field_border_active: rgba(0x6248e0a6),
+    control: rgba(0x0000000d),
+    control_hover: rgba(0x00000017),
+    control_border: rgba(0x00000040),
+    primary: rgba(0x6248e0ff),
+    primary_hover: rgba(0x7059e8ff),
+    on_primary: rgba(0xffffffff),
+};
+
+static LIGHT_ON: AtomicBool = AtomicBool::new(false);
+
+/// Switches every window to the light or the dark colours.
+pub fn set_light(light: bool) {
+    LIGHT_ON.store(light, Ordering::Relaxed);
+}
+
+/// Whether the light colours are in use.
+pub fn is_light() -> bool {
+    LIGHT_ON.load(Ordering::Relaxed)
+}
+
+/// The colours to draw with now.
+pub fn pal() -> &'static Palette {
+    if LIGHT_ON.load(Ordering::Relaxed) {
+        &LIGHT
+    } else {
+        &DARK
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Segment {
@@ -97,22 +231,23 @@ impl Kind {
 
     /// Icon background and stroke colours, and the icon's SVG path.
     fn look(self) -> (Color, &'static str, &'static str) {
+        let k = &pal().kinds;
         match self {
-            Kind::App => (rgba(0xa99bff29), "#a99bff", "M4 5h16v14H4z M4 9h16"),
+            Kind::App => (k[0].0, k[0].1, "M4 5h16v14H4z M4 9h16"),
             Kind::Setting => (
-                rgba(0x6fc3ff24),
-                "#8fd0ff",
+                k[1].0,
+                k[1].1,
                 "M12 9a3 3 0 1 0 0 6a3 3 0 1 0 0-6z M19 12h2 M3 12h2 M12 3v2 M12 19v2",
             ),
-            Kind::Folder => (rgba(0x7ee0b524), "#8be6bd", "M3 6h6l2 2h10v11H3z"),
-            Kind::File => (rgba(0xffb86b24), "#ffc285", "M14 3H6v18h12V7z M14 3v4h4"),
-            Kind::Calc => (rgba(0xffffff12), "#c9c9d6", "M5 9h14 M5 15h14"),
+            Kind::Folder => (k[2].0, k[2].1, "M3 6h6l2 2h10v11H3z"),
+            Kind::File => (k[3].0, k[3].1, "M14 3H6v18h12V7z M14 3v4h4"),
+            Kind::Calc => (k[4].0, k[4].1, "M5 9h14 M5 15h14"),
             Kind::Web => (
-                rgba(0xffffff12),
-                "#c9c9d6",
+                k[4].0,
+                k[4].1,
                 "M12 3a9 9 0 1 0 0 18a9 9 0 1 0 0-18z M3 12h18 M12 3c3 3.5 3 14.5 0 18 M12 3c-3 3.5-3 14.5 0 18",
             ),
-            Kind::Command => (rgba(0xffffff12), "#c9c9d6", "M4 17l6-5-6-5 M12 19h8"),
+            Kind::Command => (k[4].0, k[4].1, "M4 17l6-5-6-5 M12 19h8"),
         }
     }
 }
@@ -152,11 +287,12 @@ pub fn window_settings() -> window::Settings {
     }
 }
 
-/// Runs once the window exists: asks Windows to blur the backdrop. Returns
-/// whether that worked.
+/// Runs once the window exists, and again when the theme changes: asks
+/// Windows to blur the backdrop with the theme's tint. Returns whether that
+/// worked.
 #[cfg(windows)]
 pub fn setup_window(w: &dyn window::Window) -> bool {
-    window_vibrancy::apply_acrylic(w, Some((26, 26, 34, 96))).is_ok()
+    window_vibrancy::apply_acrylic(w, Some(pal().acrylic)).is_ok()
 }
 
 #[cfg(not(windows))]
@@ -254,7 +390,7 @@ pub fn view(app: &App, id: window::Id) -> Element<'_, Message> {
     }
     if !app.status.is_empty() {
         col = col.push(
-            container(text(&app.status).size(13).color(DIM))
+            container(text(&app.status).size(13).color(pal().dim))
                 .padding([0, 18])
                 .height(status_height(&app.status))
                 .center_y(Length::Fixed(status_height(&app.status))),
@@ -270,14 +406,15 @@ pub fn view(app: &App, id: window::Id) -> Element<'_, Message> {
     }
 
     let blurred = app.blurred;
+    let p = pal();
     container(col)
         .width(Fill)
         .height(Fill)
         .style(move |_| container::Style {
             background: Some(Background::Color(if blurred {
-                PANEL_BLURRED
+                p.panel_blurred
             } else {
-                PANEL
+                p.panel
             })),
             // Windows rounds the corners and draws the edge of a blurred
             // window itself.
@@ -285,7 +422,7 @@ pub fn view(app: &App, id: window::Id) -> Element<'_, Message> {
                 Border::default()
             } else {
                 Border {
-                    color: BORDER,
+                    color: p.border,
                     width: 1.0,
                     radius: RADIUS.into(),
                 }
@@ -300,13 +437,14 @@ fn line<'a>() -> Element<'a, Message> {
         .width(Fill)
         .height(1)
         .style(|_| container::Style {
-            background: Some(Background::Color(LINE)),
+            background: Some(Background::Color(pal().line)),
             ..Default::default()
         })
         .into()
 }
 
 fn header(app: &App) -> Element<'_, Message> {
+    let p = pal();
     let input = text_input("", &app.query)
         .id(Id::new(INPUT))
         .on_input(Message::Edited)
@@ -315,20 +453,20 @@ fn header(app: &App) -> Element<'_, Message> {
         .style(|_, _| text_input::Style {
             background: Background::Color(Color::TRANSPARENT),
             border: Border::default(),
-            icon: DIM,
-            placeholder: DIM,
-            value: TEXT,
-            selection: rgba(0xa99bff55),
+            icon: p.dim,
+            placeholder: p.dim,
+            value: p.text,
+            selection: p.selection,
         });
     row![
         icon(
-            "#a99bff",
+            p.accent_svg,
             "M11 4a7 7 0 1 0 0 14a7 7 0 1 0 0-14z M20 20l-3.5-3.5",
             20.0,
             2.6
         ),
         input,
-        text(&app.summary).size(12).color(DIM),
+        text(&app.summary).size(12).color(p.dim),
     ]
     .spacing(12)
     .padding([0, 18])
@@ -384,7 +522,7 @@ fn highlighted(segments: &[Segment], size: f32, color: Color) -> Element<'_, Mes
         .iter()
         .map(|s| {
             Span::new(s.text.as_str())
-                .color(if s.hit { ACCENT } else { color })
+                .color(if s.hit { pal().accent } else { color })
                 .font(if s.hit { BOLD } else { FONT })
         })
         .collect();
@@ -396,12 +534,12 @@ fn highlighted(segments: &[Segment], size: f32, color: Color) -> Element<'_, Mes
 }
 
 fn kbd(key: &str) -> Element<'_, Message> {
-    container(text(key).size(11).font(MONO).color(rgba(0xdadae4ff)))
+    container(text(key).size(11).font(MONO).color(pal().kbd_text))
         .padding([0, 6])
         .height(20)
         .center_y(20)
         .style(|_| container::Style {
-            background: Some(Background::Color(rgba(0xffffff14))),
+            background: Some(Background::Color(pal().kbd_bg)),
             border: border::rounded(4),
             ..Default::default()
         })
@@ -409,29 +547,30 @@ fn kbd(key: &str) -> Element<'_, Message> {
 }
 
 fn hint<'a>(key: &'a str, label: &'a str) -> Element<'a, Message> {
-    row![kbd(key), text(label).size(12).color(rgba(0xa4a4b4ff))]
+    row![kbd(key), text(label).size(12).color(pal().hint)]
         .spacing(6)
         .align_y(iced::Center)
         .into()
 }
 
 fn result_row(i: usize, r: &Row, selected: bool) -> Element<'_, Message> {
+    let p = pal();
     let mut names = column![highlighted(
         &r.name,
         if r.kind == Kind::Calc { 20.0 } else { 15.0 },
-        TEXT
+        p.text
     )]
     .spacing(2)
     .width(Fill);
     if !r.location.is_empty() {
-        names = names.push(highlighted(&r.location, 12.0, DIM));
+        names = names.push(highlighted(&r.location, 12.0, p.dim));
     }
-    let badge = container(text(&r.badge).size(11).color(rgba(0xc9c9d6ff)))
+    let badge = container(text(&r.badge).size(11).color(p.badge_text))
         .padding([0, 8])
         .height(22)
         .center_y(22)
         .style(|_| container::Style {
-            background: Some(Background::Color(rgba(0xffffff0f))),
+            background: Some(Background::Color(p.badge_bg)),
             border: border::rounded(6),
             ..Default::default()
         });
@@ -442,7 +581,7 @@ fn result_row(i: usize, r: &Row, selected: bool) -> Element<'_, Message> {
     })
     .size(11)
     .font(MONO)
-    .color(FAINT)
+    .color(p.faint)
     .width(44)
     .align_x(iced::Right);
     let content = row![kind_icon(r.kind), names, badge, ctrl]
@@ -460,20 +599,21 @@ fn result_row(i: usize, r: &Row, selected: bool) -> Element<'_, Message> {
 
 fn row_style(selected: bool, status: button::Status) -> button::Style {
     let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
+    let p = pal();
     button::Style {
         background: if selected {
-            Some(Background::Color(SELECTED))
+            Some(Background::Color(p.selected))
         } else if hovered {
-            Some(Background::Color(HOVER))
+            Some(Background::Color(p.hover))
         } else {
             None
         },
         border: Border {
-            color: SELECTED_RING,
+            color: p.selected_ring,
             width: if selected { 1.0 } else { 0.0 },
             radius: 9.0.into(),
         },
-        text_color: TEXT,
+        text_color: p.text,
         ..Default::default()
     }
 }
@@ -500,13 +640,14 @@ fn results(app: &App) -> Element<'_, Message> {
 fn action_panel(app: &App) -> Element<'_, Message> {
     let rows = app.actions.iter().enumerate().map(|(i, a)| {
         let selected = i == app.action_selected;
+        let p = pal();
         button(
             row![
                 text(&a.label)
                     .size(14)
-                    .color(if a.danger { DANGER } else { TEXT })
+                    .color(if a.danger { p.danger } else { p.text })
                     .width(Fill),
-                text(&a.key).size(11).font(MONO).color(FAINT),
+                text(&a.key).size(11).font(MONO).color(p.faint),
             ]
             .padding([0, 12])
             .height(ACTION_HEIGHT)
@@ -556,7 +697,7 @@ fn footer(app: &App) -> Element<'_, Message> {
             .height(FOOTER - 1.0)
             .center_y(Length::Fixed(FOOTER - 1.0))
             .style(|_| container::Style {
-                background: Some(Background::Color(rgba(0xffffff05))),
+                background: Some(Background::Color(pal().footer_bg)),
                 ..Default::default()
             }),
     ]

@@ -1,15 +1,15 @@
-//! The Settings window: the hotkey and starting with Windows. Changes are
-//! saved as soon as they are made; there is no Save button.
+//! The Settings window: the hotkey, the theme and starting with Windows.
+//! Changes are saved as soon as they are made; there is no Save button.
 
 use iced::widget::{button, checkbox, column, container, row, space, text};
-use iced::{border, window, Background, Border, Color, Element, Fill, Length};
+use iced::{border, window, Background, Border, Element, Fill, Length};
 
-use crate::ui::{self, ACCENT, DANGER, DIM, LINE, TEXT};
+use crate::config::Theme;
+use crate::ui::{self, pal};
 use crate::{App, Message};
 
 const WIDTH: f32 = 500.0;
-const HEIGHT: f32 = 330.0;
-const BACKGROUND: Color = ui::rgba(0x1c1c24ff);
+const HEIGHT: f32 = 470.0;
 
 pub fn window_settings() -> window::Settings {
     window::Settings {
@@ -30,6 +30,7 @@ pub enum Note {
 }
 
 pub fn view(app: &App) -> Element<'_, Message> {
+    let p = pal();
     let hotkey_box = container(
         text(if app.recording {
             "Press the new keys…".to_string()
@@ -40,19 +41,19 @@ pub fn view(app: &App) -> Element<'_, Message> {
         })
         .size(15)
         .font(if app.recording { ui::FONT } else { ui::MONO })
-        .color(if app.recording { ACCENT } else { TEXT }),
+        .color(if app.recording { p.accent } else { p.text }),
     )
     .padding([0, 14])
     .height(36)
     .center_y(36)
     .width(Fill)
     .style(move |_| container::Style {
-        background: Some(Background::Color(ui::rgba(0xffffff0d))),
+        background: Some(Background::Color(p.field_bg)),
         border: Border {
             color: if app.recording {
-                ui::rgba(0xa99bff99)
+                p.field_border_active
             } else {
-                ui::rgba(0xffffff1a)
+                p.field_border
             },
             width: 1.0,
             radius: 8.0.into(),
@@ -71,15 +72,15 @@ pub fn view(app: &App) -> Element<'_, Message> {
     }
 
     let note: Element<'_, Message> = match &app.hotkey_note {
-        Some(Note::Info(s)) => text(s).size(12).color(DIM).into(),
-        Some(Note::Error(s)) => text(s).size(12).color(DANGER).into(),
+        Some(Note::Info(s)) => text(s).size(12).color(p.dim).into(),
+        Some(Note::Error(s)) => text(s).size(12).color(p.danger).into(),
         None if app.recording => text("Hold Ctrl, Alt or Win and press a key. Esc cancels.")
             .size(12)
-            .color(DIM)
+            .color(p.dim)
             .into(),
         None => text("Press it in any app to open Pixie.")
             .size(12)
-            .color(DIM)
+            .color(p.dim)
             .into(),
     };
 
@@ -93,7 +94,7 @@ pub fn view(app: &App) -> Element<'_, Message> {
         .text_size(14)
         .size(18)
         .spacing(10)
-        .style(|_, status| {
+        .style(move |_, status| {
             let checked = matches!(
                 status,
                 checkbox::Status::Active { is_checked: true }
@@ -102,26 +103,43 @@ pub fn view(app: &App) -> Element<'_, Message> {
             let hovered = matches!(status, checkbox::Status::Hovered { .. });
             checkbox::Style {
                 background: Background::Color(if checked {
-                    ui::rgba(0x8b7cf6ff)
+                    p.primary
                 } else if hovered {
-                    ui::rgba(0xffffff1a)
+                    p.control_hover
                 } else {
-                    ui::rgba(0xffffff0d)
+                    p.field_bg
                 }),
-                icon_color: TEXT,
+                icon_color: p.on_primary,
                 border: Border {
-                    color: ui::rgba(0xffffff33),
+                    color: p.control_border,
                     width: if checked { 0.0 } else { 1.0 },
                     radius: 5.0.into(),
                 },
-                text_color: Some(TEXT),
+                text_color: Some(p.text),
             }
         });
     let start_note: Element<'_, Message> = match &app.autostart_error {
-        Some(e) => text(e).size(12).color(DANGER).into(),
+        Some(e) => text(e).size(12).color(p.danger).into(),
         None => text("Pixie starts hidden and waits for the hotkey.")
             .size(12)
-            .color(DIM)
+            .color(p.dim)
+            .into(),
+    };
+
+    let themes = row(Theme::ALL.map(|t| theme_button(t, t == app.theme))).spacing(6);
+    let theme_note: Element<'_, Message> = match &app.theme_error {
+        Some(e) => text(e).size(12).color(p.danger).into(),
+        None if app.theme == Theme::System => text(if cfg!(windows) {
+            "Light or dark, as Windows' app mode is set."
+        } else {
+            "Light or dark, as the system is set."
+        })
+        .size(12)
+        .color(p.dim)
+        .into(),
+        None => text("For the search bar and this window.")
+            .size(12)
+            .color(p.dim)
             .into(),
     };
 
@@ -134,13 +152,19 @@ pub fn view(app: &App) -> Element<'_, Message> {
         space().height(4),
         line(),
         space().height(4),
+        section("Theme"),
+        themes,
+        theme_note,
+        space().height(4),
+        line(),
+        space().height(4),
         section("Start-up"),
         start,
         start_note,
         space::vertical(),
         text("Changes are saved right away.")
             .size(11)
-            .color(ui::FAINT),
+            .color(p.faint),
     ]
     .spacing(10)
     .padding(24);
@@ -148,16 +172,16 @@ pub fn view(app: &App) -> Element<'_, Message> {
     container(body)
         .width(Fill)
         .height(Fill)
-        .style(|_| container::Style {
-            background: Some(Background::Color(BACKGROUND)),
-            text_color: Some(TEXT),
+        .style(move |_| container::Style {
+            background: Some(Background::Color(p.window_bg)),
+            text_color: Some(p.text),
             ..Default::default()
         })
         .into()
 }
 
 fn section(title: &str) -> Element<'_, Message> {
-    text(title).size(13).font(ui::BOLD).color(DIM).into()
+    text(title).size(13).font(ui::BOLD).color(pal().dim).into()
 }
 
 fn line<'a>() -> Element<'a, Message> {
@@ -165,31 +189,78 @@ fn line<'a>() -> Element<'a, Message> {
         .width(Fill)
         .height(Length::Fixed(1.0))
         .style(|_| container::Style {
-            background: Some(Background::Color(LINE)),
+            background: Some(Background::Color(pal().line)),
             ..Default::default()
         })
         .into()
 }
 
+/// One choice of the theme row; the chosen one is tinted and ringed like a
+/// selected result.
+fn theme_button<'a>(theme: Theme, chosen: bool) -> Element<'a, Message> {
+    let p = pal();
+    let label = match theme {
+        Theme::Dark => "Dark",
+        Theme::Light => "Light",
+        Theme::System => "Follow system",
+    };
+    button(
+        text(label)
+            .size(13)
+            .font(if chosen { ui::BOLD } else { ui::FONT })
+            .color(if chosen { p.accent } else { p.text })
+            .center(),
+    )
+    .padding([0, 16])
+    .height(36)
+    .on_press(Message::PickTheme(theme))
+    .style(move |_, status| {
+        let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
+        button::Style {
+            background: Some(Background::Color(if chosen {
+                p.selected
+            } else if hovered {
+                p.control_hover
+            } else {
+                p.control
+            })),
+            text_color: p.text,
+            border: Border {
+                color: p.selected_ring,
+                width: if chosen { 1.0 } else { 0.0 },
+                radius: 8.0.into(),
+            },
+            ..Default::default()
+        }
+    })
+    .into()
+}
+
 fn push_button(label: &str, msg: Message, primary: bool) -> Element<'_, Message> {
-    button(text(label).size(13).color(TEXT).center())
-        .padding([0, 16])
-        .height(36)
-        .on_press(msg)
-        .style(move |_, status| {
-            let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
-            let bg = match (primary, hovered) {
-                (true, false) => ui::rgba(0x7c6cf0ff),
-                (true, true) => ui::rgba(0x8b7cf6ff),
-                (false, false) => ui::rgba(0xffffff12),
-                (false, true) => ui::rgba(0xffffff1f),
-            };
-            button::Style {
-                background: Some(Background::Color(bg)),
-                text_color: TEXT,
-                border: border::rounded(8),
-                ..Default::default()
-            }
-        })
-        .into()
+    let p = pal();
+    button(
+        text(label)
+            .size(13)
+            .color(if primary { p.on_primary } else { p.text })
+            .center(),
+    )
+    .padding([0, 16])
+    .height(36)
+    .on_press(msg)
+    .style(move |_, status| {
+        let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
+        let bg = match (primary, hovered) {
+            (true, false) => p.primary,
+            (true, true) => p.primary_hover,
+            (false, false) => p.control,
+            (false, true) => p.control_hover,
+        };
+        button::Style {
+            background: Some(Background::Color(bg)),
+            text_color: if primary { p.on_primary } else { p.text },
+            border: border::rounded(8),
+            ..Default::default()
+        }
+    })
+    .into()
 }
