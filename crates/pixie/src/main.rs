@@ -7,21 +7,23 @@ mod actions;
 mod config;
 mod files;
 mod sources;
+mod ui;
 
-use std::cell::RefCell;
-use std::rc::Rc;
-use std::sync::mpsc;
+use std::sync::{mpsc, Mutex};
 use std::time::{Duration, Instant};
 
 use global_hotkey::hotkey::HotKey;
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
+use iced::futures::channel::mpsc::{unbounded, UnboundedReceiver, UnboundedSender};
+use iced::futures::{Stream, StreamExt};
+use iced::keyboard::{key::Named, Key, Modifiers};
+use iced::widget::operation;
+use iced::{event, window, Event, Size, Subscription, Task};
 use pixie_core::rank::Frecency;
 use pixie_core::{calc, Hit, Index, Item, ItemKind, Query};
 use pixie_index::proto::WireHit;
-use slint::winit_030::{winit, WinitWindowAccessor};
-use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 
-slint::include_modules!();
+use ui::{Row, Segment};
 
 /// Rows shown per query; the list shows eight and scrolls.
 const LIMIT: usize = 50;
@@ -45,7 +47,42 @@ enum Shown {
     Nothing,
 }
 
-struct App {
+/// How a row is activated: Enter, Ctrl+Enter or Ctrl+C.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mode {
+    Open,
+    Reveal,
+    Copy,
+}
+
+#[derive(Clone, Debug)]
+pub enum Message {
+    /// The query text changed.
+    Edited(String),
+    Key(Key, Modifiers),
+    /// A row was clicked.
+    Clicked(usize),
+    /// An entry of the action panel was clicked.
+    ClickedAction(usize),
+    Scrolled(f32),
+    Focused,
+    FocusLost,
+    /// From other threads: hotkey presses, file answers, scan batches.
+    Outside(Outside),
+    /// The window was created: whether the system blurs its backdrop.
+    Ready(bool),
+}
+
+#[derive(Clone, Debug)]
+pub enum Outside {
+    Hotkey(u32),
+    Files(files::Answer),
+    Scanned(Vec<Item>),
+    ScanDone,
+}
+
+pub struct App {
+    window: window::Id,
     index: Index,
     shown: Shown,
     hidden_at: Option<Instant>,
@@ -55,6 +92,7 @@ struct App {
     had_focus: bool,
     scanning: bool,
     hotkey_label: String,
+    hotkey_id: Option<u32>,
     /// File search through the indexer service.
     files: files::Remote,
     /// Number of the latest query sent to the indexer.
@@ -67,20 +105,74 @@ struct App {
     remote_pending: bool,
     /// Shown in the footer while the indexer is still reading drives.
     files_note: Option<String>,
+
+    // What the window shows.
+    pub query: String,
+    pub rows: Vec<Row>,
+    pub selected: usize,
+    pub summary: String,
+    pub status: String,
+    pub show_actions: bool,
+    pub actions: Vec<ui::ActionRow>,
+    pub action_selected: usize,
+    /// The backdrop is blurred by the system, so the panel is drawn lighter.
+    pub blurred: bool,
+    /// How far the result list is scrolled, in logical pixels.
+    scroll: f32,
+    /// Last height the window was given.
+    height: f32,
 }
 
-type Shared = Rc<RefCell<App>>;
-
-thread_local! {
-    /// Lets answers from the file search thread reach the window.
-    static UI: RefCell<Option<(slint::Weak<AppWindow>, Shared)>> = const { RefCell::new(None) };
-}
+/// Messages from other threads reach the window through this channel.
+static OUTSIDE: Mutex<Option<UnboundedReceiver<Outside>>> = Mutex::new(None);
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cfg = config::load();
-    let ui = AppWindow::new()?;
-    ui.set_reveal_label(actions::REVEAL_LABEL.into());
+    let (tx, rx) = unbounded::<Outside>();
+    *OUTSIDE.lock().unwrap() = Some(rx);
 
+    // The global hotkey. Registration fails cleanly if another app owns it.
+    let manager = GlobalHotKeyManager::new()?;
+    let hotkey: Option<HotKey> = cfg.hotkey.parse().ok();
+    let registered = match hotkey {
+        Some(h) => manager.register(h).map(|_| h).map_err(|e| e.to_string()),
+        None => Err(format!("“{}” is not a key Pixie understands", cfg.hotkey)),
+    };
+    let hotkey_id = registered.as_ref().ok().map(|h| h.id());
+    {
+        let tx = tx.clone();
+        GlobalHotKeyEvent::set_event_handler(Some(move |ev: GlobalHotKeyEvent| {
+            if ev.state == HotKeyState::Pressed {
+                let _ = tx.unbounded_send(Outside::Hotkey(ev.id));
+            }
+        }));
+    }
+    let hotkey_error = registered.err();
+    if let Some(e) = &hotkey_error {
+        eprintln!("pixie: hotkey not registered: {e}");
+    }
+
+    let boot = move || boot(&cfg, tx.clone(), hotkey_id, hotkey_error.clone());
+    let result = iced::daemon(boot, update, ui::view)
+        .title(|_: &App, _| "Pixie".to_string())
+        .theme(|_: &App, _| iced::Theme::Dark)
+        .style(|_: &App, _| iced::theme::Style {
+            background_color: iced::Color::TRANSPARENT,
+            text_color: ui::TEXT,
+        })
+        .default_font(ui::FONT)
+        .subscription(subscription)
+        .run();
+    drop(manager);
+    Ok(result?)
+}
+
+fn boot(
+    cfg: &config::Config,
+    tx: UnboundedSender<Outside>,
+    hotkey_id: Option<u32>,
+    hotkey_error: Option<String>,
+) -> (App, Task<Message>) {
     let mut items = sources::apps();
     items.extend(sources::settings());
     items.extend(sources::commands());
@@ -93,272 +185,302 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let mut index = Index::new(items);
     index.set_frecency(frecency);
-    let remote = files::Remote::start(|answer| {
-        let _ = slint::invoke_from_event_loop(move || {
-            UI.with(|u| {
-                if let Some((w, a)) = u.borrow().as_ref() {
-                    if let Some(ui) = w.upgrade() {
-                        on_files(&ui, a, answer);
-                    }
-                }
-            });
+    let remote = {
+        let tx = tx.clone();
+        files::Remote::start(move |answer| {
+            let _ = tx.unbounded_send(Outside::Files(answer));
+        })
+    };
+    if !indexer {
+        let (scan_tx, scan_rx) = mpsc::channel();
+        sources::scan_home(scan_tx, cfg.scan_limit);
+        std::thread::spawn(move || {
+            for batch in scan_rx {
+                let _ = tx.unbounded_send(Outside::Scanned(batch));
+            }
+            let _ = tx.unbounded_send(Outside::ScanDone);
         });
-    });
+    }
 
-    let app: Shared = Rc::new(RefCell::new(App {
+    let (id, open) = window::open(ui::window_settings());
+    let mut app = App {
+        window: id,
         index,
         shown: Shown::Nothing,
         hidden_at: None,
         visible: false,
         had_focus: false,
         scanning: !indexer,
-        hotkey_label: cfg.hotkey.clone(),
+        hotkey_label: if hotkey_error.is_some() {
+            String::new()
+        } else {
+            cfg.hotkey.clone()
+        },
+        hotkey_id,
         files: remote,
         gen: 0,
         local: Vec::new(),
         remote: Vec::new(),
         remote_pending: false,
         files_note: None,
-    }));
-    UI.with(|u| *u.borrow_mut() = Some((ui.as_weak(), app.clone())));
-
-    let (tx, rx) = mpsc::channel();
-    if !indexer {
-        sources::scan_home(tx, cfg.scan_limit);
-    }
-
-    // Typing.
-    {
-        let (w, a) = (ui.as_weak(), app.clone());
-        ui.on_edited(move |_| {
-            if let Some(ui) = w.upgrade() {
-                refresh(&ui, &a);
-            }
-        });
-    }
-    // Enter, Ctrl+Enter, Ctrl+C and Ctrl+1–9.
-    {
-        let (w, a) = (ui.as_weak(), app.clone());
-        ui.on_activate(move |row, mode| {
-            if let Some(ui) = w.upgrade() {
-                activate(&ui, &a, row as usize, mode.as_str());
-            }
-        });
-    }
-    // Tab: the action panel for the selected row.
-    {
-        let (w, a) = (ui.as_weak(), app.clone());
-        ui.on_open_actions(move |row| {
-            let Some(ui) = w.upgrade() else { return };
-            let a = a.borrow();
-            let Shown::Hits(hits) = &a.shown else { return };
-            let Some(hit) = hits.get(row as usize) else {
-                return;
-            };
-            let acts = actions::actions_for(&hit.item);
-            let rows: Vec<Action> = acts
-                .iter()
-                .map(|x| Action {
-                    label: x.label().into(),
-                    key: x.key().into(),
-                    danger: *x == actions::Act::Trash,
-                })
-                .collect();
-            ui.set_actions(ModelRc::new(VecModel::from(rows)));
-            ui.set_show_actions(true);
-        });
-    }
-    {
-        let (w, a) = (ui.as_weak(), app.clone());
-        ui.on_run_action(move |row, act| {
-            let Some(ui) = w.upgrade() else { return };
-            let picked = {
-                let a = a.borrow();
-                let Shown::Hits(hits) = &a.shown else { return };
-                hits.get(row as usize).map(|h| {
-                    let item = h.item.clone();
-                    (actions::actions_for(&item).get(act as usize).copied(), item)
-                })
-            };
-            let Some((Some(act), item)) = picked else {
-                return;
-            };
-            match actions::run(act, &item) {
-                Ok(()) => {
-                    if matches!(
-                        act,
-                        actions::Act::Open | actions::Act::OpenWith | actions::Act::Reveal
-                    ) {
-                        remember(&a, &item);
-                    }
-                    ui.set_show_actions(false);
-                    if act == actions::Act::Trash {
-                        ui.set_status(format!("Moved {} to the Recycle Bin", item.name).into());
-                    } else {
-                        hide(&ui, &a);
-                    }
-                }
-                Err(e) => ui.set_status(e.into()),
-            }
-        });
-    }
-    {
-        let (w, a) = (ui.as_weak(), app.clone());
-        ui.on_dismiss(move || {
-            if let Some(ui) = w.upgrade() {
-                hide(&ui, &a);
-            }
-        });
-    }
-
-    // The global hotkey. Registration fails cleanly if another app owns it.
-    let manager = GlobalHotKeyManager::new()?;
-    let hotkey: Option<HotKey> = cfg.hotkey.parse().ok();
-    let registered = match hotkey {
-        Some(h) => manager.register(h).map(|_| h).map_err(|e| e.to_string()),
-        None => Err(format!("“{}” is not a key Pixie understands", cfg.hotkey)),
+        query: String::new(),
+        rows: Vec::new(),
+        selected: 0,
+        summary: String::new(),
+        status: String::new(),
+        show_actions: false,
+        actions: Vec::new(),
+        action_selected: 0,
+        blurred: false,
+        scroll: 0.0,
+        height: 0.0,
     };
-    let hotkey_id = registered.as_ref().ok().map(|h| h.id());
-    if let Err(e) = &registered {
-        app.borrow_mut().hotkey_label.clear();
-        eprintln!("pixie: hotkey not registered: {e}");
-    }
-
-    // One timer drains hotkey presses and scan batches. Both arrive from
-    // other threads, and the index lives on this one.
-    let timer = slint::Timer::default();
-    {
-        let (w, a) = (ui.as_weak(), app.clone());
-        timer.start(
-            slint::TimerMode::Repeated,
-            Duration::from_millis(30),
-            move || {
-                let Some(ui) = w.upgrade() else { return };
-                while let Ok(ev) = GlobalHotKeyEvent::receiver().try_recv() {
-                    if Some(ev.id) == hotkey_id && ev.state == HotKeyState::Pressed {
-                        let visible = a.borrow().visible;
-                        if visible {
-                            hide(&ui, &a)
-                        } else {
-                            show(&ui, &a)
-                        }
-                    }
-                }
-                let mut grew = false;
-                loop {
-                    match rx.try_recv() {
-                        Ok(batch) => {
-                            a.borrow_mut().index.extend(batch);
-                            grew = true;
-                        }
-                        Err(mpsc::TryRecvError::Empty) => break,
-                        Err(mpsc::TryRecvError::Disconnected) => {
-                            if a.borrow().scanning {
-                                a.borrow_mut().scanning = false;
-                                grew = true;
-                            }
-                            break;
-                        }
-                    }
-                }
-                if grew && a.borrow().visible {
-                    refresh(&ui, &a);
-                }
-            },
-        );
-    }
-
-    // Hide when the user clicks elsewhere.
-    {
-        let (w, a) = (ui.as_weak(), app.clone());
-        ui.window().on_winit_window_event(move |_, ev| {
-            if let winit::event::WindowEvent::Focused(focused) = ev {
-                if *focused {
-                    a.borrow_mut().had_focus = true;
-                    return slint::winit_030::EventResult::Propagate;
-                }
-                if !a.borrow().had_focus {
-                    return slint::winit_030::EventResult::Propagate;
-                }
-                let (w, a) = (w.clone(), a.clone());
-                // Defer: the window can't be hidden from inside its own event.
-                slint::Timer::single_shot(Duration::ZERO, move || {
-                    if let Some(ui) = w.upgrade() {
-                        if a.borrow().visible {
-                            hide(&ui, &a);
-                        }
-                    }
-                });
-            }
-            slint::winit_030::EventResult::Propagate
-        });
-    }
 
     // Show once at start, so a first run says how to summon Pixie.
-    show(&ui, &app);
-    if let Err(e) = &registered {
-        ui.set_status(
-            format!(
-                "The hotkey isn't working: {e}. Pick another one in {}.",
-                config::dir().join("config.txt").display()
-            )
-            .into(),
+    let show = show(&mut app);
+    if let Some(e) = hotkey_error {
+        app.status = format!(
+            "The hotkey isn't working: {e}. Pick another one in {}.",
+            config::dir().join("config.txt").display()
         );
     }
-    slint::run_event_loop_until_quit()?;
-    drop(manager);
-    Ok(())
+    let setup = window::run(id, ui::setup_window).map(Message::Ready);
+    let task = open.discard().chain(setup).chain(show);
+    (app, task)
 }
 
-fn show(ui: &AppWindow, app: &Shared) {
-    let stale = app
-        .borrow()
-        .hidden_at
-        .is_none_or(|t| t.elapsed() > KEEP_QUERY);
-    if stale {
-        ui.set_query(SharedString::new());
-    }
-    ui.set_show_actions(false);
-    ui.set_status(SharedString::new());
-    {
-        let mut a = app.borrow_mut();
-        a.visible = true;
-        a.had_focus = false;
-    }
-    refresh(ui, app);
-    let _ = ui.show();
-    place_and_focus(ui);
-    ui.invoke_focus_input();
+fn subscription(_: &App) -> Subscription<Message> {
+    Subscription::batch([
+        Subscription::run(outside).map(Message::Outside),
+        event::listen_with(|event, _status, _id| match event {
+            Event::Keyboard(iced::keyboard::Event::KeyPressed { key, modifiers, .. }) => {
+                Some(Message::Key(key, modifiers))
+            }
+            Event::Window(window::Event::Focused) => Some(Message::Focused),
+            Event::Window(window::Event::Unfocused) => Some(Message::FocusLost),
+            _ => None,
+        }),
+    ])
 }
 
-fn hide(ui: &AppWindow, app: &Shared) {
-    {
-        let mut a = app.borrow_mut();
-        a.visible = false;
-        a.hidden_at = Some(Instant::now());
-    }
-    let _ = ui.hide();
+fn outside() -> impl Stream<Item = Outside> {
+    let rx = OUTSIDE.lock().unwrap().take();
+    rx.unwrap_or_else(|| unbounded().1).boxed()
 }
 
-/// Centre horizontally, a quarter of the way down, on the current monitor,
-/// and take keyboard focus.
-fn place_and_focus(ui: &AppWindow) {
-    ui.window().with_winit_window(|w| {
-        if let Some(m) = w.current_monitor().or_else(|| w.primary_monitor()) {
-            let (pos, size) = (m.position(), m.size());
-            let win = w.outer_size();
-            let x = pos.x + (size.width as i32 - win.width as i32) / 2;
-            let y = pos.y + size.height as i32 / 4 - (24.0 * m.scale_factor()) as i32;
-            w.set_outer_position(winit::dpi::PhysicalPosition::new(x, y));
+fn update(app: &mut App, msg: Message) -> Task<Message> {
+    match msg {
+        Message::Edited(text) => {
+            app.query = text;
+            app.selected = 0;
+            app.show_actions = false;
+            app.scroll = 0.0;
+            refresh(app);
+            Task::batch([resize(app), scroll_to(0.0)])
         }
-        w.focus_window();
-    });
+        Message::Key(key, mods) => on_key(app, key, mods),
+        Message::Clicked(row) => {
+            app.selected = row;
+            activate(app, row, Mode::Open)
+        }
+        Message::ClickedAction(i) => run_action(app, app.selected, i),
+        Message::Scrolled(y) => {
+            app.scroll = y;
+            Task::none()
+        }
+        Message::Focused => {
+            app.had_focus = true;
+            Task::none()
+        }
+        Message::FocusLost if app.visible && app.had_focus => hide(app),
+        Message::FocusLost => Task::none(),
+        Message::Ready(blurred) => {
+            app.blurred = blurred;
+            Task::none()
+        }
+        Message::Outside(Outside::Hotkey(id)) => {
+            if Some(id) != app.hotkey_id {
+                Task::none()
+            } else if app.visible {
+                hide(app)
+            } else {
+                show(app)
+            }
+        }
+        Message::Outside(Outside::Files(answer)) => on_files(app, answer),
+        Message::Outside(Outside::Scanned(batch)) => {
+            app.index.extend(batch);
+            if app.visible {
+                refresh(app);
+                return resize(app);
+            }
+            Task::none()
+        }
+        Message::Outside(Outside::ScanDone) => {
+            app.scanning = false;
+            if app.visible {
+                refresh(app);
+                return resize(app);
+            }
+            Task::none()
+        }
+    }
 }
 
-fn remember(app: &Shared, item: &Item) {
-    let mut a = app.borrow_mut();
-    a.index.record_open_item(item);
-    if let Err(e) = a.index.frecency().save(&frecency_path()) {
+fn on_key(app: &mut App, key: Key, mods: Modifiers) -> Task<Message> {
+    match key.as_ref() {
+        Key::Named(Named::ArrowUp) => move_selection(app, -1),
+        Key::Named(Named::ArrowDown) => move_selection(app, 1),
+        Key::Named(Named::Tab) => {
+            if !app.rows.is_empty() && !app.show_actions {
+                open_actions(app);
+            } else {
+                app.show_actions = false;
+            }
+            Task::batch([resize(app), focus_input()])
+        }
+        Key::Named(Named::Escape) => {
+            if app.show_actions {
+                app.show_actions = false;
+                Task::batch([resize(app), focus_input()])
+            } else if !app.query.is_empty() {
+                app.query.clear();
+                app.selected = 0;
+                app.scroll = 0.0;
+                refresh(app);
+                Task::batch([resize(app), focus_input(), scroll_to(0.0)])
+            } else {
+                hide(app)
+            }
+        }
+        Key::Named(Named::Enter) => {
+            if app.show_actions {
+                run_action(app, app.selected, app.action_selected)
+            } else if !app.rows.is_empty() {
+                let mode = if mods.control() {
+                    Mode::Reveal
+                } else {
+                    Mode::Open
+                };
+                activate(app, app.selected, mode)
+            } else {
+                Task::none()
+            }
+        }
+        Key::Character(c) if mods.control() && !mods.alt() => {
+            if c.eq_ignore_ascii_case("c") && !app.rows.is_empty() && row_has_path(app) {
+                return activate(app, app.selected, Mode::Copy);
+            }
+            match c.parse::<usize>() {
+                Ok(n @ 1..=9) if n <= app.rows.len() => activate(app, n - 1, Mode::Open),
+                _ => Task::none(),
+            }
+        }
+        _ => Task::none(),
+    }
+}
+
+fn move_selection(app: &mut App, delta: isize) -> Task<Message> {
+    if app.show_actions {
+        let last = app.actions.len().saturating_sub(1);
+        app.action_selected = app.action_selected.saturating_add_signed(delta).min(last);
+        return Task::none();
+    }
+    if app.rows.is_empty() {
+        return Task::none();
+    }
+    app.selected = app
+        .selected
+        .saturating_add_signed(delta)
+        .min(app.rows.len() - 1);
+    // Keep the selection in view.
+    let top = app.selected as f32 * ui::ROW_HEIGHT;
+    let visible = ui::list_height(app.rows.len()) - 2.0 * ui::LIST_PAD;
+    if top < app.scroll {
+        app.scroll = top;
+    } else if top + ui::ROW_HEIGHT > app.scroll + visible {
+        app.scroll = top + ui::ROW_HEIGHT - visible;
+    } else {
+        return Task::none();
+    }
+    scroll_to(app.scroll)
+}
+
+fn scroll_to(y: f32) -> Task<Message> {
+    operation::scroll_to(
+        ui::LIST,
+        operation::AbsoluteOffset {
+            x: None,
+            y: Some(y),
+        },
+    )
+}
+
+fn focus_input() -> Task<Message> {
+    operation::focus(ui::INPUT)
+}
+
+/// Sizes the window to what it shows.
+fn resize(app: &mut App) -> Task<Message> {
+    let height = ui::window_height(app);
+    if height == app.height {
+        return Task::none();
+    }
+    app.height = height;
+    window::resize(app.window, Size::new(ui::WIDTH, height))
+}
+
+fn show(app: &mut App) -> Task<Message> {
+    let stale = app.hidden_at.is_none_or(|t| t.elapsed() > KEEP_QUERY);
+    if stale {
+        app.query.clear();
+    }
+    app.show_actions = false;
+    app.status.clear();
+    app.visible = true;
+    app.had_focus = false;
+    app.scroll = 0.0;
+    refresh(app);
+    let id = app.window;
+    Task::batch([resize(app), scroll_to(0.0)])
+        .chain(window::set_mode(id, window::Mode::Windowed))
+        .chain(place(app))
+        .chain(window::gain_focus(id))
+        .chain(Task::batch([
+            focus_input(),
+            operation::select_all(ui::INPUT),
+        ]))
+}
+
+fn hide(app: &mut App) -> Task<Message> {
+    app.visible = false;
+    app.hidden_at = Some(Instant::now());
+    window::set_mode(app.window, window::Mode::Hidden)
+}
+
+/// Centre horizontally, a quarter of the way down, on the monitor with the
+/// mouse pointer.
+#[cfg(windows)]
+fn place(app: &App) -> Task<Message> {
+    window::run(app.window, ui::place_on_cursor_monitor).discard()
+}
+
+/// Centre horizontally, a quarter of the way down, on the window's monitor.
+#[cfg(not(windows))]
+fn place(app: &App) -> Task<Message> {
+    let id = app.window;
+    window::monitor_size(id).then(move |size| match size {
+        Some(s) => window::move_to(
+            id,
+            iced::Point::new((s.width - ui::WIDTH) / 2.0, s.height / 4.0 - 24.0),
+        ),
+        None => Task::none(),
+    })
+}
+
+fn remember(app: &mut App, item: &Item) {
+    app.index.record_open_item(item);
+    if let Err(e) = app.index.frecency().save(&frecency_path()) {
         eprintln!("pixie: could not save history: {e}");
     }
 }
@@ -369,69 +491,63 @@ fn frecency_path() -> std::path::PathBuf {
 
 /// Runs the current query on the launcher's own index, asks the indexer
 /// for files, and fills the rows. File results join in when they arrive.
-fn refresh(ui: &AppWindow, app: &Shared) {
-    let query = Query::parse(&ui.get_query());
-    {
-        let mut a = app.borrow_mut();
-        a.local = match &query {
-            Query::Calc(_) => Vec::new(),
-            q => a.index.search(q, LIMIT),
-        };
-        match &query {
-            Query::Search { text, ext } if !text.is_empty() => {
-                a.gen = a.gen.wrapping_add(1);
-                let q = files::Query {
-                    gen: a.gen,
-                    text: text.clone(),
-                    ext: ext.clone(),
-                    limit: LIMIT as u16,
-                };
-                a.files.search(q);
-                // The previous file results stay until the new ones
-                // arrive, a few milliseconds later, so the list does not
-                // flicker while typing.
-                a.remote_pending = true;
-            }
-            _ => {
-                a.remote.clear();
-                a.remote_pending = false;
-            }
+fn refresh(app: &mut App) {
+    let query = Query::parse(&app.query);
+    app.local = match &query {
+        Query::Calc(_) => Vec::new(),
+        q => app.index.search(q, LIMIT),
+    };
+    match &query {
+        Query::Search { text, ext } if !text.is_empty() => {
+            app.gen = app.gen.wrapping_add(1);
+            app.files.search(files::Query {
+                gen: app.gen,
+                text: text.clone(),
+                ext: ext.clone(),
+                limit: LIMIT as u16,
+            });
+            // The previous file results stay until the new ones arrive, a
+            // few milliseconds later, so the list does not flicker while
+            // typing.
+            app.remote_pending = true;
+        }
+        _ => {
+            app.remote.clear();
+            app.remote_pending = false;
         }
     }
-    render(ui, app);
+    render(app);
 }
 
-/// An answer from the indexer arrived on the UI thread.
-fn on_files(ui: &AppWindow, app: &Shared, answer: files::Answer) {
-    {
-        let mut a = app.borrow_mut();
-        match answer {
-            files::Answer::Hits {
-                gen,
-                hits,
-                ready,
-                entries,
-            } => {
-                a.files_note = (!ready)
-                    .then(|| format!("Reading drives… {} files so far", group(entries as usize)));
-                if gen != a.gen || !a.remote_pending {
-                    return;
-                }
-                a.remote = hits;
+/// An answer from the indexer arrived.
+fn on_files(app: &mut App, answer: files::Answer) -> Task<Message> {
+    match answer {
+        files::Answer::Hits {
+            gen,
+            hits,
+            ready,
+            entries,
+        } => {
+            app.files_note = (!ready)
+                .then(|| format!("Reading drives… {} files so far", group(entries as usize)));
+            if gen != app.gen || !app.remote_pending {
+                return Task::none();
             }
-            files::Answer::Unavailable { gen } => {
-                if gen != a.gen {
-                    return;
-                }
-                a.remote.clear();
-            }
+            app.remote = hits;
         }
-        a.remote_pending = false;
-        if !a.visible {
-            return;
+        files::Answer::Unavailable { gen } => {
+            if gen != app.gen {
+                return Task::none();
+            }
+            app.remote.clear();
         }
     }
-    render(ui, app);
+    app.remote_pending = false;
+    if !app.visible {
+        return Task::none();
+    }
+    render(app);
+    resize(app)
 }
 
 /// Local and indexer results, best first, without duplicates.
@@ -467,10 +583,8 @@ fn merged(a: &App) -> Vec<Found> {
 }
 
 /// Fills the rows from what is known now.
-fn render(ui: &AppWindow, app: &Shared) {
-    let text = ui.get_query().to_string();
-    let query = Query::parse(&text);
-    let mut a = app.borrow_mut();
+fn render(a: &mut App) {
+    let query = Query::parse(&a.query);
     let mut rows = Vec::new();
     let mut status = String::new();
 
@@ -482,7 +596,7 @@ fn render(ui: &AppWindow, app: &Shared) {
                     name: segments(&s, &[]),
                     location: segments("Enter copies the result", &[]),
                     badge: "Calculator".into(),
-                    kind: "calc".into(),
+                    kind: ui::Kind::Calc,
                 });
                 Shown::Calc(s)
             }
@@ -496,13 +610,13 @@ fn render(ui: &AppWindow, app: &Shared) {
             }
         },
         _ => {
-            let found = merged(&a);
+            let found = merged(a);
             for f in &found {
                 rows.push(Row {
                     name: segments(&f.item.name, &f.name_hits),
                     location: segments(&f.item.location, &f.location_hits),
                     badge: f.item.kind.label().into(),
-                    kind: kind_name(f.item.kind).into(),
+                    kind: ui::Kind::of(f.item.kind),
                 });
             }
             match &query {
@@ -516,9 +630,9 @@ fn render(ui: &AppWindow, app: &Shared) {
                     status = "No apps or files match.".into();
                     rows.push(Row {
                         name: segments(&format!("Search the web for “{text}”"), &[]),
-                        location: ModelRc::default(),
+                        location: Vec::new(),
                         badge: "Web".into(),
-                        kind: "web".into(),
+                        kind: ui::Kind::Web,
                     });
                     Shown::Web(text.clone())
                 }
@@ -536,40 +650,103 @@ fn render(ui: &AppWindow, app: &Shared) {
         }
     };
 
-    let summary = match (&a.shown, a.scanning, &a.files_note) {
+    a.summary = match (&a.shown, a.scanning, &a.files_note) {
         (_, true, _) => format!("Indexing… {} items", group(a.index.len())),
         (_, _, Some(note)) => note.clone(),
-        (Shown::Hits(h), false, None) if !text.trim().is_empty() => format!("{} results", h.len()),
+        (Shown::Hits(h), false, None) if !a.query.trim().is_empty() => {
+            format!("{} results", h.len())
+        }
         _ => String::new(),
     };
-    drop(a);
-
-    if ui.get_selected() as usize >= rows.len().max(1) {
-        ui.set_selected(0);
+    if a.selected >= rows.len().max(1) {
+        a.selected = 0;
     }
-    ui.set_results(ModelRc::new(VecModel::from(rows)));
-    ui.set_summary(summary.into());
-    ui.set_status(status.into());
+    a.rows = rows;
+    a.status = status;
 }
 
-fn activate(ui: &AppWindow, app: &Shared, row: usize, mode: &str) {
-    let result = {
-        let a = app.borrow();
-        match &a.shown {
-            Shown::Calc(v) => actions::copy_text(v).map(|_| None),
-            Shown::Web(t) => actions::web_search(t).map(|_| None),
-            Shown::Nothing => return,
-            Shown::Hits(hits) => {
-                let Some(h) = hits.get(row) else { return };
-                let item = &h.item;
-                let r = match mode {
-                    "reveal" if has_path(item.kind) => actions::run(actions::Act::Reveal, item),
-                    "copy" => actions::run(actions::Act::CopyPath, item),
-                    _ => actions::open(item),
-                };
-                // Copying a path is not "using" the item.
-                r.map(|_| (mode != "copy").then(|| item.clone()))
+fn row_has_path(app: &App) -> bool {
+    app.rows
+        .get(app.selected)
+        .is_some_and(|r| matches!(r.kind, ui::Kind::App | ui::Kind::File | ui::Kind::Folder))
+}
+
+/// Tab: the action panel for the selected row.
+fn open_actions(app: &mut App) {
+    let Shown::Hits(hits) = &app.shown else {
+        return;
+    };
+    let Some(hit) = hits.get(app.selected) else {
+        return;
+    };
+    app.actions = actions::actions_for(&hit.item)
+        .iter()
+        .map(|x| ui::ActionRow {
+            label: x.label().into(),
+            key: x.key().into(),
+            danger: *x == actions::Act::Trash,
+        })
+        .collect();
+    app.action_selected = 0;
+    app.show_actions = true;
+}
+
+fn run_action(app: &mut App, row: usize, act: usize) -> Task<Message> {
+    let picked = {
+        let Shown::Hits(hits) = &app.shown else {
+            return Task::none();
+        };
+        hits.get(row).map(|h| {
+            let item = h.item.clone();
+            (actions::actions_for(&item).get(act).copied(), item)
+        })
+    };
+    let Some((Some(act), item)) = picked else {
+        return Task::none();
+    };
+    match actions::run(act, &item) {
+        Ok(()) => {
+            if matches!(
+                act,
+                actions::Act::Open | actions::Act::OpenWith | actions::Act::Reveal
+            ) {
+                remember(app, &item);
             }
+            app.show_actions = false;
+            if actions::quit_requested() {
+                return iced::exit();
+            }
+            if act == actions::Act::Trash {
+                app.status = format!("Moved {} to the Recycle Bin", item.name);
+                Task::batch([resize(app), focus_input()])
+            } else {
+                hide(app)
+            }
+        }
+        Err(e) => {
+            app.status = e;
+            resize(app)
+        }
+    }
+}
+
+fn activate(app: &mut App, row: usize, mode: Mode) -> Task<Message> {
+    let result = match &app.shown {
+        Shown::Calc(v) => actions::copy_text(v).map(|_| None),
+        Shown::Web(t) => actions::web_search(t).map(|_| None),
+        Shown::Nothing => return Task::none(),
+        Shown::Hits(hits) => {
+            let Some(h) = hits.get(row) else {
+                return Task::none();
+            };
+            let item = &h.item;
+            let r = match mode {
+                Mode::Reveal if has_path(item.kind) => actions::run(actions::Act::Reveal, item),
+                Mode::Copy => actions::run(actions::Act::CopyPath, item),
+                _ => actions::open(item),
+            };
+            // Copying a path is not "using" the item.
+            r.map(|_| (mode != Mode::Copy).then(|| item.clone()))
         }
     };
     match result {
@@ -577,9 +754,15 @@ fn activate(ui: &AppWindow, app: &Shared, row: usize, mode: &str) {
             if let Some(item) = used {
                 remember(app, &item);
             }
-            hide(ui, app);
+            if actions::quit_requested() {
+                return iced::exit();
+            }
+            hide(app)
         }
-        Err(e) => ui.set_status(e.into()),
+        Err(e) => {
+            app.status = e;
+            resize(app)
+        }
     }
 }
 
@@ -587,27 +770,12 @@ fn has_path(k: ItemKind) -> bool {
     matches!(k, ItemKind::File | ItemKind::Folder | ItemKind::App)
 }
 
-fn kind_name(k: ItemKind) -> &'static str {
-    match k {
-        ItemKind::App => "app",
-        ItemKind::Setting => "setting",
-        ItemKind::Command => "command",
-        ItemKind::Folder => "folder",
-        ItemKind::File => "file",
-    }
-}
-
 /// Splits text into runs of matched and unmatched characters.
-fn segments(text: &str, hits: &[usize]) -> ModelRc<Segment> {
-    ModelRc::new(VecModel::from(
-        split_runs(text, hits)
-            .into_iter()
-            .map(|(text, hit)| Segment {
-                text: text.into(),
-                hit,
-            })
-            .collect::<Vec<_>>(),
-    ))
+fn segments(text: &str, hits: &[usize]) -> Vec<Segment> {
+    split_runs(text, hits)
+        .into_iter()
+        .map(|(text, hit)| Segment { text, hit })
+        .collect()
 }
 
 fn split_runs(text: &str, hits: &[usize]) -> Vec<(String, bool)> {

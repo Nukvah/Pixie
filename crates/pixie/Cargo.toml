@@ -7,12 +7,17 @@ description = "Pixie: a keyboard-first launcher"
 [dependencies]
 pixie-core = { path = "../pixie-core" }
 pixie-index = { path = "../pixie-index" }
-slint = { version = "1.19", features = ["unstable-winit-030"] }
+# Software rendering only (tiny-skia): no GPU driver in the process, which
+# keeps memory low. iced is MIT licensed.
+iced = { version = "0.14", default-features = false, features = ["tiny-skia", "crisp", "thread-pool", "svg", "x11", "wayland"] }
 global-hotkey = "0.7"
 opener = { version = "0.8", features = ["reveal"] }
 arboard = { version = "3", default-features = false }
 dirs = "6"
 trash = "5"
 
-[build-dependencies]
-slint-build = "1.19"
+[target.'cfg(windows)'.dependencies]
+# Frosted (acrylic) backdrop behind the window, drawn by Windows itself.
+window-vibrancy = "0.8"
+raw-window-handle = "0.6"
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_UI_WindowsAndMessaging"] }

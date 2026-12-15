@@ -113,7 +113,14 @@ already owns it, Pixie says so when it starts.
 | `crates/pixie-core` | Query parsing, fuzzy ranking (on top of `nucleo-matcher`), frecency, calculator. No OS calls. |
 | `crates/pixie-index` | The whole-drive name index and its per-keystroke search, and the messages between launcher and indexer. No OS calls beyond the standard library. |
 | `crates/pixie-indexer` | The indexer service: NTFS file table and change journal, named pipe, service install. |
-| `crates/pixie` | The Slint window, global hotkey, sources of results, and launching. |
+| `crates/pixie` | The window ([iced](https://iced.rs), MIT), global hotkey, sources of results, and launching. |
+
+### The window
+
+The window is drawn in software (iced's tiny-skia renderer), so no GPU driver
+loads into the process: Pixie stays around 40 MB of memory, also at 4K. On
+Windows the system blurs what is behind the window (acrylic) and draws its
+rounded corners and shadow; elsewhere the panel is drawn opaque.
 
 ### Not done yet
 
