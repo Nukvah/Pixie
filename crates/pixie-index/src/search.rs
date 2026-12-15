@@ -7,8 +7,11 @@
 //!    rough score with no alignment keeps the best 2,000.
 //! 3. fzf-style score (nucleo) on what is left; top 50 kept per thread.
 //! 4. Folder paths only as a fallback: when names alone give fewer than
-//!    about 50 results (always the case for words with `\` or `/`), words
-//!    may also match the folders an entry sits in, scored lower.
+//!    about 50 good results (always the case for words with `\` or `/`),
+//!    words may also match the folders an entry sits in, scored lower. A
+//!    name match is weak when a word's letters are spread thin across it
+//!    (`dwnld` in `QdewWinNelHelperd.dll`); weak matches rank below good
+//!    ones and below folder-path matches, and don't count as good results.
 //!
 //! Scores use the same scale as the launcher's own ranking (pixie-core), so
 //! the launcher can merge file results with apps and commands directly.
@@ -19,6 +22,7 @@ use std::time::{Duration, Instant};
 
 use memchr::{memchr, memchr2, memmem};
 use nucleo_matcher::pattern::{AtomKind, CaseMatching, Normalization, Pattern};
+use nucleo_matcher::Utf32Str as Hay;
 use nucleo_matcher::{Config, Matcher, Utf32Str};
 use rayon::prelude::*;
 
@@ -28,8 +32,13 @@ use crate::index::{flag, EntryId, Index, NONE, SEP};
 /// Above this many survivors a cheap pre-rank picks `PRE_RANK_KEEP`.
 const PRE_RANK_LIMIT: usize = 20_000;
 const PRE_RANK_KEEP: usize = 2_000;
-/// Fewer name matches than this, and folder paths are searched too.
+/// Fewer good name matches than this, and folder paths are searched too.
 pub const PATH_FALLBACK: usize = 50;
+/// A word whose fuzzy score is below this many points per letter matched
+/// with its letters spread thin: few of them start words or follow each
+/// other. (A letter matched alone scores 16; runs and word starts add more.)
+const WEAK_PER_LETTER: u32 = 18;
+const WEAK_PENALTY: u32 = 60;
 /// The rest mirror pixie-core's ranking so scores can be merged.
 const NAME_BONUS: u32 = 40;
 const FOLDER_BOOST: u32 = 10;
@@ -168,12 +177,13 @@ impl Searcher {
         } else {
             &survivors
         };
-        let name_top = to_score
+        let (name_top, good) = to_score
             .par_chunks(256)
             .map_init(
                 || (Matcher::new(Config::DEFAULT), Vec::<char>::new()),
                 |(m, buf), chunk| {
                     let mut heap = Heap::with_capacity(limit + 1);
+                    let mut good = 0;
                     for &i in chunk {
                         let Some((penalty, visible)) = placement(idx, i, &opts.hidden) else {
                             continue;
@@ -181,24 +191,37 @@ impl Searcher {
                         if !visible {
                             continue;
                         }
-                        let Some(raw) = pattern.score(Utf32Str::new(idx.name(i), buf), m) else {
+                        let Some((raw, weak)) =
+                            score_words(&pattern, Utf32Str::new(idx.name(i), buf), m)
+                        else {
                             continue;
                         };
                         let (name, f) = idx.match_name(i);
                         let raw = raw + NAME_BONUS + start_bonus(name, first, f);
+                        let raw = if weak {
+                            raw - WEAK_PENALTY.min(raw)
+                        } else {
+                            good += 1;
+                            raw
+                        };
                         push_top(&mut heap, limit, final_score(idx, i, raw, penalty), i);
                     }
-                    heap
+                    (heap, good)
                 },
             )
-            .reduce(Heap::new, |a, b| merge(a, b, limit));
+            .reduce(
+                || (Heap::new(), 0),
+                |(a, ga), (b, gb)| (merge(a, b, limit), ga + gb),
+            );
         t.score = start.elapsed();
 
         // 4. Folder paths, when names alone give few results.
         let start = Instant::now();
         let mut path_ids = Vec::new();
         let mut top = name_top;
-        if survivors.len() < PATH_FALLBACK
+        // Pre-ranked lists hold thousands of names; enough of them are good.
+        if !t.pre_ranked
+            && good < PATH_FALLBACK
             && tokens.len() <= 8
             && tokens.iter().all(|t| t.len() < 255)
         {
@@ -254,6 +277,20 @@ impl Searcher {
         self.prev = Some(survivors);
         (hits, t)
     }
+}
+
+/// The fuzzy score of every word, summed, and whether any word matched
+/// weakly. `None` when a word does not match.
+pub fn score_words(pattern: &Pattern, hay: Hay<'_>, m: &mut Matcher) -> Option<(u32, bool)> {
+    let mut total = 0;
+    let mut weak = false;
+    for atom in &pattern.atoms {
+        let s = atom.score(hay, m)? as u32;
+        let letters = atom.needle_text().len() as u32;
+        weak |= s < letters * WEAK_PER_LETTER;
+        total += s;
+    }
+    Some((total, weak))
 }
 
 /// Fills in which letters matched, for the rows that will be shown.
@@ -543,16 +580,36 @@ fn cheap_name_score(idx: &Index, i: EntryId, tokens: &[&[u8]]) -> i32 {
     score
 }
 
-/// For folder-path matches: words found whole in the name count, then
-/// shorter names win. (Depth is left to the real score: walking every
-/// survivor's folders here costs more than it sorts out.)
+/// For folder-path matches: words found whole in the name count most,
+/// then words whose letters are in the name with the first one starting a
+/// word, then shorter names win. (Depth is left to the real score: walking
+/// every survivor's folders here costs more than it sorts out.)
 fn cheap_path_score(idx: &Index, i: EntryId, tokens: &[&[u8]]) -> i32 {
     let (name, folded) = idx.match_name(i);
-    let whole = tokens
-        .iter()
-        .filter(|t| find_ci(name, t, folded).is_some())
-        .count() as i32;
-    whole * 100 - name.len() as i32
+    let mut score = -(name.len() as i32).min(80);
+    for tok in tokens {
+        if find_ci(name, tok, folded).is_some() {
+            score += 100;
+        } else if is_subseq(tok, name, folded) && word_starts_with(name, tok[0], folded) {
+            score += 40;
+        }
+    }
+    score
+}
+
+/// Does a word in `name` start with the (folded) byte `b`?
+fn word_starts_with(name: &[u8], b: u8, folded: bool) -> bool {
+    let eq = |c: u8| {
+        if folded {
+            c == b
+        } else {
+            c.to_ascii_lowercase() == b
+        }
+    };
+    name.first().is_some_and(|&c| eq(c))
+        || name
+            .windows(2)
+            .any(|w| !w[0].is_ascii_alphanumeric() && w[0] < 128 && eq(w[1]))
 }
 
 /// Finds the folded `needle` in `hay`; ASCII letters in a not-folded `hay`
@@ -713,6 +770,70 @@ mod tests {
         assert_eq!(names(&ix, &hits), vec!["Starfall plan.md"]);
         let mut fresh = Searcher::new();
         assert_eq!(fresh.search(&ix, "star", &opts()).0, hits);
+    }
+
+    /// A drive's worth of names whose letters happen to contain the query,
+    /// spread thin, must not bury the file the query abbreviates.
+    #[test]
+    fn scattered_name_matches_lose_to_a_folder_match() {
+        let mut ix = Index::new();
+        let v = ix.add_volume("C:", 5);
+        let mut b = Batch::default();
+        b.push(6, 5, "Users", Attrs::DIR);
+        b.push(7, 6, "Mirelle", Attrs::DIR);
+        b.push(8, 7, "Downloads", Attrs::DIR);
+        b.push(9, 8, "report-q3.pdf", Attrs::FILE);
+        b.push(20, 5, "System", Attrs::DIR);
+        b.push(21, 7, "Music", Attrs::DIR);
+        for k in 0..3_000u64 {
+            // Every letter of "dwnld" and "rpt" in order, few at word starts.
+            b.push(
+                100 + k,
+                20,
+                &format!("RedpWinStelHelperd{k}.dll"),
+                Attrs::FILE,
+            );
+            b.push(
+                10_000 + k,
+                7,
+                &format!("remote-file-download-parts{k}.json"),
+                Attrs::FILE,
+            );
+            // Under Downloads, with "rpt" loosely in the name.
+            b.push(
+                20_000 + k,
+                8,
+                &format!("Morepower Moonforge part {k}.mkv"),
+                Attrs::FILE,
+            );
+            b.push(
+                30_000 + k,
+                21,
+                &format!("Starfall Dawn Lullaby Drift {k}.flac"),
+                Attrs::FILE,
+            );
+        }
+        ix.load(v, b);
+        let mut s = Searcher::new();
+        let (hits, _) = s.search(&ix, "dwnld rpt", &opts());
+        let n = names(&ix, &hits);
+        assert_eq!(n[0], "report-q3.pdf", "{:?}", &n[..5]);
+
+        // A long name is not cut by the rough pre-rank of folder matches.
+        ix.upsert(
+            v,
+            50_000,
+            8,
+            "Moonforge quarterly report final 2026.pdf",
+            Attrs::FILE,
+        );
+        let (hits, _) = Searcher::new().search(&ix, "dwnld rpt", &opts());
+        let n = names(&ix, &hits);
+        assert!(
+            n[..3].contains(&"Moonforge quarterly report final 2026.pdf".to_string()),
+            "{:?}",
+            &n[..5]
+        );
     }
 
     #[test]
