@@ -98,9 +98,9 @@ pub struct Palette {
 }
 
 pub const DARK: Palette = Palette {
-    panel: rgba(0x1a1a22eb),
-    panel_blurred: rgba(0x1a1a2299),
-    acrylic: (26, 26, 34, 96),
+    panel: rgba(0x111117f2),
+    panel_blurred: rgba(0x111117c4),
+    acrylic: (14, 14, 20, 150),
     border: rgba(0xffffff17),
     text: rgba(0xf4f4f8ff),
     dim: rgba(0x9a9aabff),
@@ -126,7 +126,7 @@ pub const DARK: Palette = Palette {
         (rgba(0xffb86b24), "#ffc285"),
         (rgba(0xffffff12), "#c9c9d6"),
     ],
-    window_bg: rgba(0x1c1c24ff),
+    window_bg: rgba(0x14141aff),
     field_bg: rgba(0xffffff0d),
     field_border: rgba(0xffffff1a),
     field_border_active: rgba(0xa99bff99),
