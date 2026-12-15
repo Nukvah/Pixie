@@ -1,6 +1,6 @@
 # Builds Pixie's Windows installer into target\package\Pixie-VERSION-setup-x64.exe.
 #
-#   powershell -File packaging\build.ps1 [-Makensis C:\path\to\makensis.exe] [-NoBuild]
+#   powershell -ExecutionPolicy Bypass -File packaging\build.ps1 [-Makensis C:\path\to\makensis.exe] [-NoBuild]
 #
 # Builds pixie.exe and pixie-indexer.exe (release) unless -NoBuild, writes
 # THIRD-PARTY-LICENSES.txt when cargo-about 0.9.3 is installed, then runs NSIS.

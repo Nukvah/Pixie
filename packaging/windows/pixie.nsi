@@ -266,8 +266,8 @@ Section "un.Pixie" UnSecApp
   DeleteRegKey HKLM "${APP_KEY}"
   DeleteRegKey HKLM "${UNINSTALL_KEY}"
 
-  ; The saved index and the indexer's log.
-  RMDir /r "$COMMONAPPDATA\Pixie"
+  ; The saved index and the indexer's log (C:\ProgramData\Pixie: $APPDATA for all users).
+  RMDir /r "$APPDATA\Pixie"
 
   !insertmacro WaitWritable "$INSTDIR\${EXE}"
   Delete "$INSTDIR\${EXE}"

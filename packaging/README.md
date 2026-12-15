@@ -9,7 +9,7 @@ nothing reaches users until the draft is published.
 
 ```powershell
 cargo install cargo-about --version 0.9.3 --features cli --locked   # licence list (optional locally)
-powershell -File packaging\build.ps1                                # needs NSIS 3 (makensis)
+powershell -ExecutionPolicy Bypass -File packaging\build.ps1                                # needs NSIS 3 (makensis)
 ```
 
 ## Versions
