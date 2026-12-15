@@ -78,6 +78,8 @@ pub enum Message {
     CancelHotkey,
     ResetHotkey,
     ToggleAutostart(bool),
+    /// The cogwheel in the search bar was clicked.
+    OpenSettings,
     /// Settings: a theme was picked.
     PickTheme(config::Theme),
     /// The system switched between light and dark (reported by iced; on
@@ -427,6 +429,7 @@ fn update(app: &mut App, msg: Message) -> Task<Message> {
             app.autostart = autostart::enabled();
             Task::none()
         }
+        Message::OpenSettings => open_settings(app),
         Message::PickTheme(t) => {
             app.theme = t;
             app.theme_error = config::save_theme(t)
