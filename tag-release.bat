@@ -24,8 +24,13 @@ echo %VER%| findstr /r /x "[0-9][0-9]*\.[0-9][0-9]*" >nul && set "VER=%VER%.0"
 echo %VER%| findstr /r /x "[0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*" >nul || (echo Use numbers like 1.1 or 1.1.2. & goto :askversion)
 set "TAG=v%VER%"
 
-git rev-parse -q --verify "refs/tags/%TAG%" >nul && (echo %TAG% already exists. Pick a new version. & goto :askversion)
 git ls-remote --exit-code --tags origin "refs/tags/%TAG%" >nul 2>nul && (echo %TAG% already exists on GitHub. Pick a new version. & goto :askversion)
+rem A tag only on this PC is left over from a run that never pushed it (window closed at the
+rem push or the sign-in), so GitHub never built it. Remove it and tag again below.
+git rev-parse -q --verify "refs/tags/%TAG%" >nul && (
+  echo %TAG% is only on this PC, left from an earlier try that never reached GitHub. Removing it.
+  git tag -d %TAG% >nul || goto :fail
+)
 
 :askcommit
 echo.
