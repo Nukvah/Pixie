@@ -401,13 +401,15 @@ mod os {
             free(&ii);
             let mut px = color?;
             // BGRA to RGBA.
-            for p in px.chunks_exact_mut(4) {
+            let (pixels, _) = px.as_chunks_mut::<4>();
+            for p in pixels.iter_mut() {
                 p.swap(0, 2);
             }
             // Old icons carry no alpha: the mask says what is see-through (set = clear).
-            if px.chunks_exact(4).all(|p| p[3] == 0) {
+            if pixels.iter().all(|p| p[3] == 0) {
                 let mask = mask?;
-                for (p, m) in px.chunks_exact_mut(4).zip(mask.chunks_exact(4)) {
+                let (mask, _) = mask.as_chunks::<4>();
+                for (p, m) in pixels.iter_mut().zip(mask) {
                     p[3] = if m[0] == 0 { 255 } else { 0 };
                 }
             }
