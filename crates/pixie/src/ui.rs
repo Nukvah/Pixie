@@ -11,10 +11,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use iced::widget::text::Span;
 use iced::widget::{
-    button, column, container, rich_text, row, scrollable, space, svg, text, text_input, Id,
+    button, column, container, image, rich_text, row, scrollable, space, svg, text, text_input, Id,
 };
 use iced::{border, font, window, Background, Border, Color, Element, Fill, Font, Length};
 
+use crate::icons::{self, Art};
 use crate::{App, Message};
 
 /// Logical width of the window.
@@ -229,26 +230,17 @@ impl Kind {
         }
     }
 
-    /// Icon background and stroke colours, and the icon's SVG path.
-    fn look(self) -> (Color, &'static str, &'static str) {
+    /// Icon tile background and stroke colour.
+    fn look(self) -> (Color, &'static str) {
         let k = &pal().kinds;
-        match self {
-            Kind::App => (k[0].0, k[0].1, "M4 5h16v14H4z M4 9h16"),
-            Kind::Setting => (
-                k[1].0,
-                k[1].1,
-                "M12 9a3 3 0 1 0 0 6a3 3 0 1 0 0-6z M19 12h2 M3 12h2 M12 3v2 M12 19v2",
-            ),
-            Kind::Folder => (k[2].0, k[2].1, "M3 6h6l2 2h10v11H3z"),
-            Kind::File => (k[3].0, k[3].1, "M14 3H6v18h12V7z M14 3v4h4"),
-            Kind::Calc => (k[4].0, k[4].1, "M5 9h14 M5 15h14"),
-            Kind::Web => (
-                k[4].0,
-                k[4].1,
-                "M12 3a9 9 0 1 0 0 18a9 9 0 1 0 0-18z M3 12h18 M12 3c3 3.5 3 14.5 0 18 M12 3c-3 3.5-3 14.5 0 18",
-            ),
-            Kind::Command => (k[4].0, k[4].1, "M4 17l6-5-6-5 M12 19h8"),
-        }
+        let i = match self {
+            Kind::App => 0,
+            Kind::Setting => 1,
+            Kind::Folder => 2,
+            Kind::File => 3,
+            Kind::Calc | Kind::Web | Kind::Command => 4,
+        };
+        (k[i].0, k[i].1)
     }
 }
 
@@ -258,6 +250,7 @@ pub struct Row {
     pub location: Vec<Segment>,
     pub badge: String,
     pub kind: Kind,
+    pub art: Art,
 }
 
 #[derive(Clone, Debug)]
@@ -459,12 +452,7 @@ fn header(app: &App) -> Element<'_, Message> {
             selection: p.selection,
         });
     row![
-        icon(
-            p.accent_svg,
-            "M11 4a7 7 0 1 0 0 14a7 7 0 1 0 0-14z M20 20l-3.5-3.5",
-            20.0,
-            2.6
-        ),
+        quiet(p.accent_svg, "search", 20.0),
         input,
         text(&app.summary).size(12).color(p.dim),
     ]
@@ -502,9 +490,64 @@ fn svg_handle(stroke: &str, path: &str, width: f32) -> svg::Handle {
     })
 }
 
-fn kind_icon<'a>(kind: Kind) -> Element<'a, Message> {
-    let (bg, stroke, path) = kind.look();
-    container(icon(stroke, path, 18.0, 2.4))
+/// A quiet-icons stroke icon in the given colour.
+fn quiet<'a>(stroke: &str, name: &str, size: f32) -> Element<'a, Message> {
+    svg(quiet_handle(stroke, name))
+        .width(size)
+        .height(size)
+        .into()
+}
+
+fn quiet_handle(stroke: &str, name: &str) -> svg::Handle {
+    thread_local! {
+        static CACHE: RefCell<Vec<(String, svg::Handle)>> = const { RefCell::new(Vec::new()) };
+    }
+    let key = format!("{stroke}|{name}");
+    CACHE.with(|c| {
+        if let Some((_, h)) = c.borrow().iter().find(|(k, _)| *k == key) {
+            return h.clone();
+        }
+        let doc = icons::ui_svg(name)
+            .unwrap_or_else(|| icons::ui_svg("gear").unwrap_or_default())
+            .replace("currentColor", stroke);
+        let h = svg::Handle::from_memory(doc.into_bytes());
+        c.borrow_mut().push((key, h.clone()));
+        h
+    })
+}
+
+/// A quiet-icons file-type icon, in the palette for the theme.
+fn file_handle(kind: icons::FileKind) -> svg::Handle {
+    thread_local! {
+        static CACHE: RefCell<Vec<((icons::FileKind, bool), svg::Handle)>> = const { RefCell::new(Vec::new()) };
+    }
+    let key = (kind, !is_light());
+    CACHE.with(|c| {
+        if let Some((_, h)) = c.borrow().iter().find(|(k, _)| *k == key) {
+            return h.clone();
+        }
+        let h = svg::Handle::from_memory(kind.svg(key.1).as_bytes());
+        c.borrow_mut().push((key, h.clone()));
+        h
+    })
+}
+
+/// The picture at the start of a row: a stroke icon on a tile in the kind's colour, or a
+/// colour icon (file type, or the system's) on its own, in the same 32-pixel square.
+fn kind_icon<'a>(kind: Kind, art: &Art) -> Element<'a, Message> {
+    let (bg, stroke) = kind.look();
+    let glyph = match art {
+        Art::Ui(name) => quiet(stroke, name, 18.0),
+        Art::Own(path) => icon(stroke, path, 18.0, 2.4),
+        Art::File(k) => return svg(file_handle(*k)).width(32).height(32).into(),
+        Art::Os(key, k) => {
+            return match icons::system_icon(key) {
+                Some(h) => image(h).width(32).height(32).into(),
+                None => svg(file_handle(*k)).width(32).height(32).into(),
+            }
+        }
+    };
+    container(glyph)
         .width(32)
         .height(32)
         .center(32)
@@ -584,7 +627,7 @@ fn result_row(i: usize, r: &Row, selected: bool) -> Element<'_, Message> {
     .color(p.faint)
     .width(44)
     .align_x(iced::Right);
-    let content = row![kind_icon(r.kind), names, badge, ctrl]
+    let content = row![kind_icon(r.kind, &r.art), names, badge, ctrl]
         .spacing(12)
         .padding([0, 12])
         .height(ROW_HEIGHT)
@@ -713,14 +756,11 @@ fn footer(app: &App) -> Element<'_, Message> {
     .into()
 }
 
-/// A cogwheel: eight teeth around a hub.
-const COG: &str = "M19.07 9.81 L21.41 10.09 L21.41 13.91 L19.07 14.19 L18.55 15.45 L20.00 17.30 L17.30 20.00 L15.45 18.55 L14.19 19.07 L13.91 21.41 L10.09 21.41 L9.81 19.07 L8.55 18.55 L6.70 20.00 L4.00 17.30 L5.45 15.45 L4.93 14.19 L2.59 13.91 L2.59 10.09 L4.93 9.81 L5.45 8.55 L4.00 6.70 L6.70 4.00 L8.55 5.45 L9.81 4.93 L10.09 2.59 L13.91 2.59 L14.19 4.93 L15.45 5.45 L17.30 4.00 L20.00 6.70 L18.55 8.55z M12 9a3 3 0 1 0 0 6a3 3 0 1 0 0-6z";
-
 /// The small cogwheel in the footer's right corner: opens Settings.
 fn settings_button<'a>() -> Element<'a, Message> {
     let p = pal();
     button(
-        container(icon(p.kinds[4].1, COG, 15.0, 1.8))
+        container(quiet(p.kinds[4].1, "gear", 15.0))
             .width(24)
             .height(24)
             .center(24),

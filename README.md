@@ -179,6 +179,21 @@ loads into the process: Pixie stays around 40 MB of memory, also at 4K. On
 Windows the system blurs what is behind the window (acrylic) and draws its
 rounded corners and shadow; elsewhere the panel is drawn opaque.
 
+### Icons
+
+Icons come from [quiet-icons](https://github.com/Nukvah/quiet-icons): stroke
+icons for settings, commands and the search bar, and colour icons for file
+types, picked by extension. Where quiet-icons has nothing that fits, Pixie
+shows the system's own icon: each app's icon, and the icon Windows uses for
+file types quiet-icons doesn't know (on Linux these keep the plain file icon
+for now). A few rows that neither has an icon for (sums, Shut down, Sign out)
+keep a glyph of Pixie's own.
+
+The icons are copied into `crates/pixie/icons/quiet/`, so building needs
+nothing else. To pick up new or changed icons, run
+`pwsh crates/pixie/icons/sync.ps1` (add `-Source ..\quiet-icons` for a local
+checkout) and commit the result.
+
 ### Not done yet
 
 - Tray icon and starting with the computer (the indexer service already starts with Windows)

@@ -8,6 +8,7 @@ mod autostart;
 mod config;
 mod files;
 mod hotkey;
+mod icons;
 mod instance;
 mod settings;
 mod sources;
@@ -122,6 +123,8 @@ pub enum Outside {
     Quit,
     /// The updater has news.
     Update(update::State),
+    /// A system icon has loaded; the window draws it.
+    Icon,
 }
 
 pub struct App {
@@ -316,6 +319,12 @@ fn boot(
             let _ = tx.unbounded_send(Outside::Files(answer));
         })
     };
+    {
+        let tx = tx.clone();
+        icons::start(move || {
+            let _ = tx.unbounded_send(Outside::Icon);
+        });
+    }
     let updater = update::supported().then(|| {
         let tx = tx.clone();
         update::Updater::start(cfg.updates, move |state| {
@@ -557,6 +566,8 @@ fn update(app: &mut App, msg: Message) -> Task<Message> {
         Message::Outside(Outside::Tray(tray::Pick::Settings)) => open_settings(app),
         Message::Outside(Outside::Tray(tray::Pick::Quit)) => iced::exit(),
         Message::Outside(Outside::Quit) => iced::exit(),
+        // Nothing to change: the rows read the loaded icon when drawn.
+        Message::Outside(Outside::Icon) => Task::none(),
         Message::Outside(Outside::Update(state)) => {
             if let update::State::Ready(r) = &state {
                 offer_update(app, &r.version);
@@ -1051,6 +1062,7 @@ fn render(a: &mut App) {
                     location: segments("Enter copies the result", &[]),
                     badge: "Calculator".into(),
                     kind: ui::Kind::Calc,
+                    art: icons::calc(),
                 });
                 Shown::Calc(s)
             }
@@ -1071,6 +1083,7 @@ fn render(a: &mut App) {
                     location: segments(&f.item.location, &f.location_hits),
                     badge: f.item.kind.label().into(),
                     kind: ui::Kind::of(f.item.kind),
+                    art: icons::for_item(&f.item),
                 });
             }
             match &query {
@@ -1087,6 +1100,7 @@ fn render(a: &mut App) {
                         location: Vec::new(),
                         badge: "Web".into(),
                         kind: ui::Kind::Web,
+                        art: icons::web(),
                     });
                     Shown::Web(text.clone())
                 }
@@ -1122,6 +1136,11 @@ fn render(a: &mut App) {
     }
     if a.selected >= rows.len().max(1) {
         a.selected = 0;
+    }
+    for r in &rows {
+        if let icons::Art::Os(key, _) = &r.art {
+            icons::request(key);
+        }
     }
     a.rows = rows;
     a.status = status;

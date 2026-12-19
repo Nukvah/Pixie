@@ -1,0 +1,11 @@
+# Extension to file kind, from quiet-icons' src/files.ts. Written by sync.ps1.
+video: mkv mp4 m4v avi mov wmv webm flv mpg mpeg ts m2ts vob ogv 3gp
+audio: mp3 flac wav ogg opus m4a aac wma ape alac aiff dsf mka
+image: png jpg jpeg gif webp bmp tif tiff heic avif svg psd raw
+archive: zip rar 7z tar gz tgz bz2 xz zst cab cbz cbr
+disc: iso img bin cue nrg mdf dmg
+pdf: pdf
+text: txt md nfo log doc docx odt rtf csv xls xlsx json xml ini sfv
+book: epub mobi azw azw3 fb2 djvu
+app: exe msi apk appimage deb rpm bat cmd
+subtitle: srt ass ssa sub vtt idx
