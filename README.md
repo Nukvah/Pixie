@@ -31,7 +31,7 @@ When nothing matches, the last row searches the web.
 
 ## Install (Windows)
 
-Download `Pixie-1.0.0-setup-x64.exe` from the
+Download `Pixie-1.0.1-setup-x64.exe` from the
 [releases](https://github.com/Nukvah/Pixie/releases) and run it. It asks for
 administrator rights once, because it also installs the indexer service that
 makes whole-drive file search fast. Pixie goes in `C:\Program Files\Pixie`;

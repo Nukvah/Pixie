@@ -2662,7 +2662,7 @@ dependencies = [
 
 [[package]]
 name = "pixie"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "arboard",
  "base64 0.22.1",
@@ -2686,14 +2686,14 @@ dependencies = [
 
 [[package]]
 name = "pixie-core"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "nucleo-matcher",
 ]
 
 [[package]]
 name = "pixie-index"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "memchr",
  "nucleo-matcher",
@@ -2703,7 +2703,7 @@ dependencies = [
 
 [[package]]
 name = "pixie-indexer"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "pixie-index",
  "rayon",
