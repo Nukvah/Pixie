@@ -55,8 +55,9 @@ for /f "tokens=3" %%v in ('git show %SHA%:Cargo.toml 2^>nul ^| findstr /b /c:"ve
 if "%APPVER%"=="%VER%" (
   echo OK: Pixie's version in that commit is %APPVER%.
 ) else (
-  echo WARNING: Pixie says version "%APPVER%" in that commit, not %VER%.
-  echo          The release would report the wrong version. Merge the version bump first.
+  echo STOP: Pixie says version "%APPVER%" in that commit, not %VER%.
+  echo       The release build would fail. Merge the version bump to main first, then run this again.
+  goto :fail
 )
 git cat-file -e %SHA%:docs/releases/%VER%.md 2>nul || echo NOTE: docs\releases\%VER%.md is missing, so Settings shows no notes for it.
 

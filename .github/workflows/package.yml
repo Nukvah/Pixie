@@ -51,6 +51,14 @@ jobs:
         with:
           name: windows-installer
           path: dist
+      # The installer is named after Cargo.toml's version, so a tag pushed before the version bump
+      # would ship an app that reports the old version.
+      - name: Tag matches Cargo.toml
+        run: |
+          test -f "dist/Pixie-${GITHUB_REF_NAME#v}-setup-x64.exe" || {
+            echo "::error::Tag $GITHUB_REF_NAME doesn't match the version in Cargo.toml (built: $(ls dist)). Merge the version bump, delete the tag and tag again."
+            exit 1
+          }
       # latest.json + signature: what Pixie's update check reads (crates/pixie/src/update.rs).
       # The key is the repository secret UPDATE_SIGNING_KEY (packaging/README.md).
       - name: Update manifest

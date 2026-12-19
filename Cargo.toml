@@ -4,4 +4,4 @@ members = ["crates/pixie-core", "crates/pixie-index", "crates/pixie-indexer", "c
 
 [workspace.package]
 edition = "2021"
-version = "1.0.0"
+version = "1.0.1"

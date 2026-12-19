@@ -1,6 +1,6 @@
 # Packaging
 
-Pixie ships as one Windows installer, `Pixie-1.0.0-setup-x64.exe`, about 3 MB (pixie.exe and
+Pixie ships as one Windows installer, `Pixie-1.0.1-setup-x64.exe`, about 3 MB (pixie.exe and
 pixie-indexer.exe, about 10 MB unpacked). It is built by [`build.ps1`](build.ps1) into
 `target\package\`, and by the **Packages** workflow on GitHub (Actions › Packages › Run
 workflow), which keeps it as a downloadable artifact. Pushing a version tag (`v1.1.0`, or run
