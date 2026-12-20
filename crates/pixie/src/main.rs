@@ -8,7 +8,6 @@ mod autostart;
 mod clips;
 mod config;
 mod files;
-mod glass;
 mod hotkey;
 mod icons;
 mod instance;
@@ -121,7 +120,6 @@ pub enum Message {
     InstallUpdate,
     /// Settings: look for updates daily, on or off.
     ToggleUpdates(bool),
-    ToggleGlass(bool),
     /// The clips popup's search text changed.
     ClipsEdited(String),
     /// A clip was clicked: paste it.
@@ -227,12 +225,6 @@ pub struct App {
     pub action_selected: usize,
     /// The backdrop is blurred by the system, so the panel is drawn lighter.
     pub blurred: bool,
-    /// The Liquid glass setting.
-    pub glass_on: bool,
-    /// The screen under the search bar, copied as it showed.
-    glass: Option<glass::Glass>,
-    /// The glass to draw behind the search bar, while it shows.
-    pub glass_image: Option<iced::widget::image::Handle>,
     /// How far the result list is scrolled, in logical pixels.
     scroll: f32,
     /// Last height the window was given.
@@ -476,9 +468,6 @@ fn boot(
         actions: Vec::new(),
         action_selected: 0,
         blurred: false,
-        glass_on: cfg.glass,
-        glass: None,
-        glass_image: None,
         scroll: 0.0,
         height: 0.0,
         settings: None,
@@ -795,16 +784,6 @@ fn update(app: &mut App, msg: Message) -> Task<Message> {
             Task::none()
         }
         Message::InstallUpdate => install_update(app),
-        Message::ToggleGlass(on) => {
-            app.glass_on = on;
-            app.theme_error = config::save_glass(on)
-                .err()
-                .map(|e| format!("Works now, but couldn't be saved: {e}"));
-            if !on {
-                drop_glass(app);
-            }
-            Task::none()
-        }
         Message::ToggleUpdates(on) => {
             app.updates_on = on;
             app.update_error = config::save_updates(on)
@@ -1162,10 +1141,6 @@ fn resize(app: &mut App) -> Task<Message> {
         return Task::none();
     }
     let height = ui::window_height(app);
-    app.glass_image = app
-        .glass
-        .as_mut()
-        .map(|g| g.image(height, ui::pal().acrylic));
     if height == app.height {
         return Task::none();
     }
@@ -1174,14 +1149,6 @@ fn resize(app: &mut App) -> Task<Message> {
 }
 
 fn show(app: &mut App) -> Task<Message> {
-    // Copied only while the window is hidden, so the copy shows what is
-    // behind it and not Pixie itself.
-    app.glass = if app.glass_on && !app.visible {
-        glass::Glass::capture(ui::WIDTH, ui::MAX_HEIGHT)
-    } else {
-        None
-    };
-    app.glass_image = None;
     if app.view != View::Launcher {
         app.view = View::Launcher;
         // Sized again: the clips popup had its own size.
@@ -1217,14 +1184,7 @@ fn hide(app: &mut App) -> Task<Message> {
     app.updated_to = None;
     app.visible = false;
     app.hidden_at = Some(Instant::now());
-    drop_glass(app);
     window::set_mode(app.window, window::Mode::Hidden)
-}
-
-/// Lets go of the screen copy and the glass drawn from it.
-pub(crate) fn drop_glass(app: &mut App) {
-    app.glass = None;
-    app.glass_image = None;
 }
 
 /// Centre horizontally, a quarter of the way down, on the monitor with the

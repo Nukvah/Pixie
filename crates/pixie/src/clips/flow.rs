@@ -29,8 +29,6 @@ pub fn show(app: &mut App) -> Task<Message> {
         }
     }
     crate::drop_rename(app);
-    // The clips popup keeps the system's blur.
-    crate::drop_glass(app);
     app.view = View::Clips;
     // The search bar sizes itself again when it is shown next.
     app.height = 0.0;

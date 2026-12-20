@@ -199,8 +199,6 @@ scan_limit = 400000
 recent_files = on
 # Installed copy: look for new versions daily and download them (on or off)
 updates = on
-# Windows: liquid glass behind the search bar (on), or the system's blur (off)
-glass = on
 # Clipboard history (Windows): remember copies (on or off), and its hotkey
 clips = on
 clips_hotkey = Alt+V
@@ -233,15 +231,6 @@ The window is drawn in software (iced's tiny-skia renderer), so no GPU driver
 loads into the process: Pixie stays around 40 MB of memory, also at 4K. On
 Windows the system blurs what is behind the window (acrylic) and draws its
 rounded corners and shadow; elsewhere the panel is drawn opaque.
-
-With `glass = on` (Windows), the search bar shows liquid glass instead:
-just before it opens, Pixie copies the part of the screen it will cover,
-and draws that copy bent along a thin rim (strength × ratio⁸, so the middle
-stays flat), with coloured fringes, a light frost, the theme's tint and a
-rim that catches the colours next to it (`src/glass.rs`). The bar doesn't
-move while open, so the copy stays lined up; it is drawn again when the bar
-changes height, takes a few milliseconds, and is let go when the bar hides.
-The clipboard popup keeps the system's blur.
 
 ### Icons
 
