@@ -141,6 +141,11 @@ pub fn save_updates(on: bool) -> std::io::Result<()> {
     save("updates", if on { "on" } else { "off" })
 }
 
+/// Saves the liquid glass setting, keeping the rest of the file as it is.
+pub fn save_glass(on: bool) -> std::io::Result<()> {
+    save("glass", on_off(on))
+}
+
 /// Saves the theme, keeping the rest of the file as it is.
 pub fn save_theme(theme: Theme) -> std::io::Result<()> {
     save("theme", theme.word())

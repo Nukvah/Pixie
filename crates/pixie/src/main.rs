@@ -125,6 +125,7 @@ pub enum Message {
     InstallUpdate,
     /// Settings: look for updates daily, on or off.
     ToggleUpdates(bool),
+    ToggleGlass(bool),
     /// The clips popup's search text changed.
     ClipsEdited(String),
     /// A clip was clicked: paste it.
@@ -231,7 +232,7 @@ pub struct App {
     /// The backdrop is blurred by the system, so the panel is drawn lighter.
     pub blurred: bool,
     /// The `glass` setting: draw liquid glass behind the search bar.
-    glass_on: bool,
+    pub glass_on: bool,
     /// While the search bar is open with glass: the screen behind it.
     backdrop: Option<glass::Backdrop>,
     /// The glass drawn from it for the window's current height.
@@ -819,6 +820,16 @@ fn update(app: &mut App, msg: Message) -> Task<Message> {
             Task::none()
         }
         Message::InstallUpdate => install_update(app),
+        Message::ToggleGlass(on) => {
+            app.glass_on = on;
+            app.theme_error = config::save_glass(on)
+                .err()
+                .map(|e| format!("Works now, but couldn't be saved: {e}"));
+            if !on {
+                drop_glass(app);
+            }
+            Task::none()
+        }
         Message::ToggleUpdates(on) => {
             app.updates_on = on;
             app.update_error = config::save_updates(on)

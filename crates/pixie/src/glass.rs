@@ -46,6 +46,7 @@ pub struct Rendered {
 
 /// Logical height of the screen copy: the tallest the search bar gets
 /// (eight rows, footer and a status line), with room to spare.
+#[cfg_attr(not(windows), allow(dead_code))]
 pub const CAPTURE_HEIGHT: f32 = 640.0;
 /// Win11 rounds the window's corners by this much (logical px).
 const CORNER: f32 = 8.0;
