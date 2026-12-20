@@ -81,6 +81,11 @@ Needs Rust (stable). On Debian or Ubuntu also install
 cargo run --release -p pixie
 ```
 
+On Windows, `build.bat` does it in one go: it gets the latest `main` from
+GitHub (or a branch you name, such as a pull request's), builds
+`target\release\pixie.exe` and offers to start it. It stops rather than
+overwrite changes of your own in the folder.
+
 Pixie opens once at start, then hides until you press the hotkey.
 
 ## Tray icon and settings
