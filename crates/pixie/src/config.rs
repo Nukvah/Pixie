@@ -11,8 +11,9 @@
 //! recent_files = on
 //! # Colours: dark, light, or system (follow Windows' app mode)
 //! theme = dark
-//! # Windows: liquid glass behind the search bar, or the system's blur (on or off)
-//! glass = on
+//! # Windows: liquid glass behind the search bar instead of the system's
+//! # blur; still being tuned, so off unless turned on (on or off)
+//! glass = off
 //! # Installed on Windows: look for new versions daily and download them (on or off)
 //! updates = on
 //! # Clipboard history (Windows): record copies, and the key that opens it
@@ -113,7 +114,7 @@ impl Default for Config {
             scan_limit: 400_000,
             recent_files: true,
             theme: Theme::Dark,
-            glass: true,
+            glass: false,
             updates: true,
             clips: Clips::default(),
         }
@@ -317,8 +318,8 @@ mod tests {
         assert!(parse("recent_files = maybe").recent_files);
         assert_eq!(d.theme, Theme::Dark, "dark unless set");
         assert!(d.updates, "on unless turned off");
-        assert!(d.glass, "glass unless turned off");
-        assert!(!parse("glass = off").glass);
+        assert!(!d.glass, "acrylic unless glass is turned on");
+        assert!(parse("glass = on").glass);
         assert!(!parse("updates = off").updates);
         assert_eq!(parse("theme = Light").theme, Theme::Light);
         assert_eq!(parse("theme = system").theme, Theme::System);
