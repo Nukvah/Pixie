@@ -198,7 +198,7 @@ scan_limit = 400000
 # Put files you changed lately first (on or off)
 recent_files = on
 # Windows: liquid glass behind the search bar, or the system's blur (on or off)
-glass = on
+glass = off
 # Installed copy: look for new versions daily and download them (on or off)
 updates = on
 # Clipboard history (Windows): remember copies (on or off), and its hotkey
