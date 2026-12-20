@@ -27,6 +27,9 @@ const HEADER: f32 = 56.0;
 const FOOTER: f32 = 40.0;
 const ACTION_HEIGHT: f32 = 40.0;
 const RADIUS: f32 = 14.0;
+/// The tallest the search bar gets: two lines of status, eight rows and the
+/// footer. The glass copies this much of the screen.
+pub const MAX_HEIGHT: f32 = HEADER + 1.0 + 72.0 + 8.0 * ROW_HEIGHT + 2.0 * LIST_PAD + FOOTER;
 
 pub const INPUT: &str = "query";
 pub const LIST: &str = "results";
@@ -403,7 +406,24 @@ pub fn view(app: &App, id: window::Id) -> Element<'_, Message> {
         col = col.push(footer(app));
     }
 
-    panel(app.blurred, col.into())
+    match &app.glass_image {
+        Some(glass) => on_glass(glass, col.into()),
+        None => panel(app.blurred, col.into()),
+    }
+}
+
+/// The search bar over liquid glass: the glass already holds the theme's
+/// tint, and Windows rounds the corners and draws the edge.
+fn on_glass<'a>(glass: &image::Handle, content: Element<'a, Message>) -> Element<'a, Message> {
+    iced::widget::stack![
+        image(glass.clone())
+            .width(Fill)
+            .height(Fill)
+            .content_fit(iced::ContentFit::Fill)
+            .filter_method(image::FilterMethod::Nearest),
+        container(content).width(Fill).height(Fill),
+    ]
+    .into()
 }
 
 /// The popup's panel: tinted over the system's blur, or opaque with an edge.

@@ -71,6 +71,8 @@ pub struct Config {
     pub updates: bool,
     /// The clipboard history.
     pub clips: Clips,
+    /// Draw liquid glass behind the search bar (Windows).
+    pub glass: bool,
 }
 
 /// The clipboard history's settings: the `clips_` keys.
@@ -111,6 +113,7 @@ impl Default for Config {
             theme: Theme::Dark,
             updates: true,
             clips: Clips::default(),
+            glass: true,
         }
     }
 }
@@ -134,6 +137,11 @@ pub fn save_hotkey(hotkey: &str) -> std::io::Result<()> {
 /// Saves whether to look for updates, keeping the rest of the file as it is.
 pub fn save_updates(on: bool) -> std::io::Result<()> {
     save("updates", if on { "on" } else { "off" })
+}
+
+/// Saves the liquid glass setting, keeping the rest of the file as it is.
+pub fn save_glass(on: bool) -> std::io::Result<()> {
+    save("glass", on_off(on))
 }
 
 /// Saves the theme, keeping the rest of the file as it is.
@@ -248,6 +256,11 @@ pub fn parse(text: &str) -> Config {
                     c.updates = on;
                 }
             }
+            ("glass", v) => {
+                if let Some(on) = switch(v) {
+                    c.glass = on;
+                }
+            }
             ("theme", v) => {
                 if let Some(t) = Theme::from_word(v) {
                     c.theme = t;
@@ -308,6 +321,8 @@ mod tests {
         assert_eq!(d.theme, Theme::Dark, "dark unless set");
         assert!(d.updates, "on unless turned off");
         assert!(!parse("updates = off").updates);
+        assert!(d.glass, "glass unless turned off");
+        assert!(!parse("glass = off").glass);
         assert_eq!(parse("theme = Light").theme, Theme::Light);
         assert_eq!(parse("theme = system").theme, Theme::System);
         assert_eq!(parse("theme = purple").theme, Theme::Dark);
