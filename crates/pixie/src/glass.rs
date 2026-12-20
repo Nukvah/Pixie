@@ -360,7 +360,12 @@ fn capture(x: i32, y: i32, width: u32, height: u32) -> Option<Vec<u8>> {
             ) != 0;
             if ok {
                 let src = std::slice::from_raw_parts(bits as *const u8, out.len());
-                for (o, s) in out.chunks_exact_mut(4).zip(src.chunks_exact(4)) {
+                for (o, s) in out
+                    .as_chunks_mut::<4>()
+                    .0
+                    .iter_mut()
+                    .zip(src.as_chunks::<4>().0)
+                {
                     o.copy_from_slice(&[s[2], s[1], s[0], 255]);
                 }
             }
@@ -379,7 +384,7 @@ mod tests {
 
     fn backdrop(w: u32, h: u32) -> Backdrop {
         let mut pixels = vec![0u8; (w * h * 4) as usize];
-        for (i, p) in pixels.chunks_exact_mut(4).enumerate() {
+        for (i, p) in pixels.as_chunks_mut::<4>().0.iter_mut().enumerate() {
             let (x, y) = (i as u32 % w, i as u32 / w);
             let line = x % 20 < 2 || y % 20 < 2;
             p.copy_from_slice(&if line {
