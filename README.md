@@ -29,6 +29,35 @@ Things you open often move to the top.
 
 When nothing matches, the last row searches the web.
 
+## Clipboard history (Windows)
+
+Pixie remembers what you copy: text, links, colours, code, files and
+folders, and images, with the app they came from. Press **Alt+V** in any app
+to see them, type to search, and press **Enter** to paste the clip into the
+app you were in. Copying the same thing again moves it to the top instead of
+adding it twice, and content that password managers mark as private is
+skipped.
+
+| Key | Does |
+| --- | --- |
+| Enter, click | Paste into the app you were in; the clip moves to the top |
+| Shift+Enter | Paste as plain text (files as their paths) |
+| Tab, Shift+Tab | Show only text, links, images, files, colours, code or pinned clips |
+| Ctrl+P | Pin or unpin; pinned clips stay on top and are never removed |
+| Ctrl+Delete | Forget the clip |
+| Ctrl+O | Show a file or image clip in File Explorer |
+| Up / Down, Page Up / Page Down | Move the selection |
+| Esc | Clear the search, then the filter, then hide |
+
+The history is kept in `%APPDATA%\pixie\clips` (`clips.db`, with images as
+PNG files beside it). Unpinned clips are forgotten after 30 days or beyond
+5,000 clips; Settings changes both. The tray menu has **Clipboard history**
+and **Pause recording**.
+
+The clipboard history began as Wisp, a separate app. The first time Pixie
+starts on a computer with Wisp's history, it copies the clips, images, clip
+sets and Wisp's settings over; Wisp's own folder is left as it was.
+
 ## Install (Windows)
 
 Download `Pixie-1.0.1-setup-x64.exe` from the
@@ -52,12 +81,18 @@ Needs Rust (stable). On Debian or Ubuntu also install
 cargo run --release -p pixie
 ```
 
+On Windows, `build.bat` does it in one go: it gets the latest `main` from
+GitHub (or a branch you name, such as a pull request's), builds
+`target\release\pixie.exe` and offers to start it. It stops rather than
+overwrite changes of your own in the folder.
+
 Pixie opens once at start, then hides until you press the hotkey.
 
 ## Tray icon and settings
 
 On Windows Pixie puts an icon in the notification area. Click it to open the
-search bar; right-click it for **Open Pixie**, **Settings…** and **Quit Pixie**.
+search bar; right-click it for **Open Pixie**, **Clipboard history**, **Pause
+recording**, **Settings…** and **Quit Pixie**.
 Typing `pixie settings` or `> quit` in the search bar does the same.
 
 Settings has these, all saved as soon as you change them:
@@ -67,6 +102,12 @@ Settings has these, all saved as soon as you change them:
   app already uses that combination, Pixie says so and keeps the old one.
   **Reset** goes back to Alt+Space. If the hotkey isn't working at start,
   Settings opens by itself so you can pick another.
+- **Clipboard history.** Whether Pixie remembers what you copy (off frees
+  its hotkey too), its hotkey (Alt+V unless changed), where it opens (the
+  centre of the screen like the search bar, at the text cursor, or as a
+  drawer by the tray), how long and how many clips it keeps, whether it
+  also keeps images and files, **Clear history** (pinned clips stay) and
+  **Open folder**.
 - **Start Pixie when I sign in.** Adds Pixie to your start-up apps (on
   Windows, the `Pixie` value under `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`;
   on Linux, `~/.config/autostart/pixie.desktop`). It starts hidden, with
@@ -158,6 +199,17 @@ scan_limit = 400000
 recent_files = on
 # Installed copy: look for new versions daily and download them (on or off)
 updates = on
+# Clipboard history (Windows): remember copies (on or off), and its hotkey
+clips = on
+clips_hotkey = Alt+V
+# Where it opens: beam-centre, beam-cursor or drawer
+clips_style = beam-centre
+# Forget unpinned clips after this many days, and beyond this many (0 = never)
+clips_keep_days = 30
+clips_max = 5000
+# Also remember copied images, and copied files and folders (on or off)
+clips_images = on
+clips_files = on
 ```
 
 The hotkey takes names like `Ctrl+Space` or `Ctrl+Shift+K`. If another app
@@ -170,7 +222,8 @@ already owns it, Pixie says so when it starts.
 | `crates/pixie-core` | Query parsing, fuzzy ranking (on top of `nucleo-matcher`), frecency, calculator. No OS calls. |
 | `crates/pixie-index` | The whole-drive name index and its per-keystroke search, and the messages between launcher and indexer. No OS calls beyond the standard library. |
 | `crates/pixie-indexer` | The indexer service: NTFS file table and change journal, named pipe, service install. |
-| `crates/pixie` | The window ([iced](https://iced.rs), MIT), global hotkey, sources of results, and launching. |
+| `crates/pixie-clips` | The clipboard history: storage in SQLite, search, filters, clip sets, images, where the popup goes, and reading what Wisp left. No OS calls. |
+| `crates/pixie` | The window ([iced](https://iced.rs), MIT), global hotkeys, sources of results, launching, and the clipboard listener and pasting (`src/clips`). |
 
 ### The window
 
@@ -202,3 +255,8 @@ checkout) and commit the result.
 - Typo tolerance (one wrong letter), Shift+Enter to run as administrator, rename
 - `pixie toggle` for Wayland desktops, where apps can't grab a global key
 - Light theme and a settings window
+
+## Licence
+
+Pixie is licensed under either of [MIT](LICENSE-MIT) or
+[Apache 2.0](LICENSE-APACHE), at your option.

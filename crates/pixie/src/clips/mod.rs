@@ -1,0 +1,463 @@
+//! The clipboard history: the second part of Pixie, opened with its own
+//! hotkey (Alt+V unless changed). It began as Wisp, a separate app.
+//!
+//! On Windows a listener thread records every copy into a SQLite database
+//! in `clips` inside Pixie's config folder (`pixie-clips` does the storing
+//! and searching). The popup lists the newest clips; typing searches them,
+//! Enter puts the selected one back on the clipboard and pastes it into the
+//! app that was in front. Outside Windows nothing is recorded yet, and the
+//! popup says so.
+
+pub mod flow;
+pub mod import;
+pub mod view;
+#[cfg(windows)]
+pub mod win;
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::Arc;
+
+use iced::widget::image;
+use iced::Color;
+use pixie_clips::clip::{now_secs, relative_time};
+use pixie_clips::{images, Clip, ClipContent, Filter, Kind, Store};
+
+use crate::config;
+use crate::icons::{self, Art};
+
+/// Most clips the popup lists at once.
+pub const LIST_LIMIT: usize = 200;
+
+/// Whether this system can record the clipboard.
+pub const SUPPORTED: bool = cfg!(windows);
+
+/// Switches the UI flips while the listener thread runs.
+#[derive(Default)]
+pub struct CaptureOptions {
+    /// The Clipboard history setting.
+    pub on: AtomicBool,
+    /// Pause recording, from the tray menu.
+    pub paused: AtomicBool,
+    pub images: AtomicBool,
+    pub files: AtomicBool,
+    pub keep_days: AtomicU32,
+    pub max: AtomicU32,
+}
+
+/// The folder with the history: `clips.db`, `images` and `Clip sets`.
+pub fn dir() -> PathBuf {
+    config::dir().join("clips")
+}
+
+/// One row of the clip list.
+#[derive(Clone, Debug)]
+pub struct ClipRow {
+    pub id: i64,
+    pub kind: Kind,
+    pub title: String,
+    /// "Pinned · Notepad · 5 min".
+    pub meta: String,
+    pub pinned: bool,
+    pub art: Art,
+    /// A small picture of an image clip.
+    pub thumb: Option<image::Handle>,
+    /// The colour a colour clip names.
+    pub swatch: Option<Color>,
+}
+
+pub struct Clips {
+    pub settings: config::Clips,
+    /// The UI's own connection; the listener thread has another.
+    store: Option<Store>,
+    /// Why the history couldn't be opened.
+    pub store_error: Option<String>,
+    pub switches: Arc<CaptureOptions>,
+    listening: bool,
+
+    // What the popup shows.
+    pub query: String,
+    pub filter: Filter,
+    pub rows: Vec<ClipRow>,
+    pub selected: usize,
+    /// "120 clips", or "3 of 120" while searching or filtering.
+    pub count_label: String,
+    /// A line above the list: an error, or what an action did.
+    pub status: String,
+    /// How far the list is scrolled, in logical pixels.
+    pub scroll: f32,
+    thumbs: HashMap<i64, image::Handle>,
+    /// The window that was in front before the popup opened; paste goes there.
+    pub previous: isize,
+}
+
+impl Clips {
+    pub fn new(settings: config::Clips) -> Clips {
+        let clips = Clips {
+            settings,
+            store: None,
+            store_error: None,
+            switches: Arc::new(CaptureOptions::default()),
+            listening: false,
+            query: String::new(),
+            filter: Filter::All,
+            rows: Vec::new(),
+            selected: 0,
+            count_label: String::new(),
+            status: String::new(),
+            scroll: 0.0,
+            thumbs: HashMap::new(),
+            previous: 0,
+        };
+        clips.apply_switches();
+        clips
+    }
+
+    /// Opens the history and, when the setting is on, starts recording.
+    /// `captured` runs on the listener thread after each new clip.
+    pub fn start(&mut self, captured: impl Fn() + Send + Clone + 'static) {
+        if !SUPPORTED {
+            return;
+        }
+        match Store::open(&dir()) {
+            Ok(s) => {
+                let _ = s.apply_retention(self.settings.keep_days, self.settings.max, now_secs());
+                self.store = Some(s);
+            }
+            Err(e) => {
+                self.store_error = Some(format!("The clipboard history couldn't be opened: {e}"));
+                return;
+            }
+        }
+        self.listen(captured);
+    }
+
+    /// Starts the listener thread once, when recording is on.
+    pub fn listen(&mut self, captured: impl Fn() + Send + 'static) {
+        if self.listening || !self.settings.on || self.store.is_none() {
+            return;
+        }
+        self.listening = true;
+        #[cfg(windows)]
+        start_capture(self.switches.clone(), captured);
+        #[cfg(not(windows))]
+        drop(captured);
+    }
+
+    /// Passes the settings to the listener thread.
+    pub fn apply_switches(&self) {
+        let s = &self.switches;
+        s.on.store(self.settings.on, Ordering::Relaxed);
+        s.images.store(self.settings.images, Ordering::Relaxed);
+        s.files.store(self.settings.files, Ordering::Relaxed);
+        s.keep_days
+            .store(self.settings.keep_days, Ordering::Relaxed);
+        s.max.store(self.settings.max, Ordering::Relaxed);
+    }
+
+    /// Applies new limits to the history now.
+    pub fn apply_retention(&mut self) {
+        if let Some(store) = &self.store {
+            let _ = store.apply_retention(self.settings.keep_days, self.settings.max, now_secs());
+        }
+        self.thumbs.clear();
+    }
+
+    pub fn paused(&self) -> bool {
+        self.switches.paused.load(Ordering::Relaxed)
+    }
+
+    pub fn set_paused(&self, paused: bool) {
+        self.switches.paused.store(paused, Ordering::Relaxed);
+    }
+
+    /// The history opened and recording works on this system.
+    pub fn ready(&self) -> bool {
+        self.store.is_some()
+    }
+
+    /// Back to the newest clips, for a fresh opening of the popup.
+    pub fn reset(&mut self) {
+        self.query.clear();
+        self.filter = Filter::All;
+        self.selected = 0;
+        self.scroll = 0.0;
+        self.status.clear();
+        self.refresh();
+    }
+
+    /// Lists the clips for the current search text and filter.
+    pub fn refresh(&mut self) {
+        let Some(store) = self.store.as_ref() else {
+            self.rows.clear();
+            self.count_label.clear();
+            return;
+        };
+        let (clips, matches) = store
+            .search(&self.query, self.filter, LIST_LIMIT)
+            .unwrap_or_default();
+        let total = store.count().unwrap_or(0);
+        let now = now_secs();
+        if self.thumbs.len() > 4 * LIST_LIMIT {
+            self.thumbs.clear();
+        }
+        let thumbs = &mut self.thumbs;
+        self.rows = clips
+            .iter()
+            .map(|c| clip_row(c, now, store, thumbs))
+            .collect();
+        if self.selected >= self.rows.len() {
+            self.selected = self.rows.len().saturating_sub(1);
+        }
+        let narrowed = !self.query.trim().is_empty() || self.filter != Filter::All;
+        self.count_label = count_label(narrowed, matches, total);
+    }
+
+    pub fn selected_id(&self) -> Option<i64> {
+        self.rows.get(self.selected).map(|r| r.id)
+    }
+
+    /// Tab and Shift+Tab: the next or previous kind of clip.
+    pub fn cycle_filter(&mut self, back: bool) {
+        let n = Filter::ALL.len() as i32;
+        let i = self.filter.index() + if back { -1 } else { 1 };
+        self.filter = Filter::from_index(i.rem_euclid(n));
+        self.selected = 0;
+        self.scroll = 0.0;
+        self.refresh();
+    }
+
+    /// The selected clip's whole content, for pasting; it moves to the top.
+    pub fn take_for_paste(&mut self) -> Result<Option<ClipContent>, String> {
+        let (Some(store), Some(id)) = (self.store.as_ref(), self.selected_id()) else {
+            return Ok(None);
+        };
+        let content = store
+            .content(id)
+            .map_err(|e| format!("Couldn't read the clip: {e}"))?;
+        if content.is_some() {
+            let _ = store.touch(id, now_secs());
+        }
+        Ok(content)
+    }
+
+    /// Ctrl+P: pin the selected clip, or unpin it. Pinned clips stay on top
+    /// and are never removed.
+    pub fn toggle_pin(&mut self) {
+        let (Some(store), Some(row)) = (self.store.as_ref(), self.rows.get(self.selected)) else {
+            return;
+        };
+        let id = row.id;
+        if let Err(e) = store.set_pinned(id, !row.pinned) {
+            self.status = format!("Couldn't change that: {e}");
+            return;
+        }
+        self.refresh();
+        if let Some(i) = self.rows.iter().position(|r| r.id == id) {
+            self.selected = i;
+        }
+    }
+
+    /// Ctrl+Delete: forget the selected clip.
+    pub fn forget(&mut self) {
+        let (Some(store), Some(id)) = (self.store.as_ref(), self.selected_id()) else {
+            return;
+        };
+        if let Err(e) = store.delete(id) {
+            self.status = format!("Couldn't forget the clip: {e}");
+            return;
+        }
+        self.thumbs.remove(&id);
+        self.refresh();
+    }
+
+    /// Settings: forget every clip but the pinned ones.
+    pub fn clear_history(&mut self) -> Result<usize, String> {
+        let Some(store) = self.store.as_ref() else {
+            return Ok(0);
+        };
+        let n = store.clear(true).map_err(|e| e.to_string())?;
+        self.thumbs.clear();
+        self.refresh();
+        Ok(n)
+    }
+
+    /// Ctrl+O: the file or image to show in File Explorer.
+    pub fn selected_path(&self) -> Option<PathBuf> {
+        let (store, id) = (self.store.as_ref()?, self.selected_id()?);
+        match store.content(id).ok()?? {
+            ClipContent::Files(paths) => paths.into_iter().next(),
+            ClipContent::Image { .. } => store.image_path(id).ok().flatten(),
+            ClipContent::Text(_) => None,
+        }
+    }
+}
+
+/// "1 clip", "120 clips", or "3 of 120" while narrowed.
+fn count_label(narrowed: bool, matches: usize, total: i64) -> String {
+    match (narrowed, total) {
+        (_, 0) => String::new(),
+        (false, 1) => "1 clip".into(),
+        (false, n) => format!("{n} clips"),
+        (true, n) => format!("{matches} of {n}"),
+    }
+}
+
+fn clip_row(
+    c: &Clip,
+    now: i64,
+    store: &Store,
+    thumbs: &mut HashMap<i64, image::Handle>,
+) -> ClipRow {
+    let swatch = (c.kind == Kind::Color)
+        .then(|| parse_hex_color(&c.text))
+        .flatten();
+    let thumb = if c.kind == Kind::Image {
+        if let std::collections::hash_map::Entry::Vacant(slot) = thumbs.entry(c.id) {
+            let picture = store
+                .thumb_path(c)
+                .and_then(|p| std::fs::read(p).ok())
+                .and_then(|b| images::decode_png(&b));
+            if let Some(r) = picture {
+                slot.insert(image::Handle::from_rgba(r.width, r.height, r.pixels));
+            }
+        }
+        thumbs.get(&c.id).cloned()
+    } else {
+        None
+    };
+    let mut meta = String::new();
+    if c.pinned {
+        meta.push_str("Pinned · ");
+    }
+    if let Some(app) = &c.source_app {
+        meta.push_str(app);
+        meta.push_str(" · ");
+    }
+    meta.push_str(&relative_time(c.created_at, now));
+    ClipRow {
+        id: c.id,
+        kind: c.kind,
+        title: c.title(),
+        meta,
+        pinned: c.pinned,
+        art: art(c),
+        thumb,
+        swatch,
+    }
+}
+
+/// The picture at the start of a clip's row.
+fn art(c: &Clip) -> Art {
+    match c.kind {
+        Kind::Text => Art::Own(icons::TEXT),
+        Kind::Url => Art::Ui("link"),
+        Kind::Code => Art::Own(icons::PROMPT),
+        Kind::Color => Art::Ui("copy"),
+        Kind::Image => Art::File(icons::FileKind::Image),
+        Kind::Files => match c.text.lines().next() {
+            Some(first) => {
+                let path = std::path::Path::new(first);
+                if path.is_dir() {
+                    Art::File(icons::FileKind::Folder)
+                } else {
+                    let name = first.rsplit(['\\', '/']).next().unwrap_or(first);
+                    icons::for_file(name, path)
+                }
+            }
+            None => Art::File(icons::FileKind::File),
+        },
+    }
+}
+
+/// `#rgb`, `#rgba`, `#rrggbb` or `#rrggbbaa`.
+fn parse_hex_color(text: &str) -> Option<Color> {
+    let hex = text.trim().strip_prefix('#')?;
+    let digits: Vec<u8> = hex
+        .chars()
+        .map(|c| c.to_digit(16).map(|d| d as u8))
+        .collect::<Option<_>>()?;
+    let (r, g, b, a) = match digits.len() {
+        3 | 4 => {
+            let d = |i: usize| digits.get(i).map(|v| v * 17);
+            (d(0)?, d(1)?, d(2)?, d(3).unwrap_or(255))
+        }
+        6 | 8 => {
+            let d = |i: usize| {
+                digits
+                    .get(i * 2)
+                    .zip(digits.get(i * 2 + 1))
+                    .map(|(h, l)| h * 16 + l)
+            };
+            (d(0)?, d(1)?, d(2)?, d(3).unwrap_or(255))
+        }
+        _ => return None,
+    };
+    Some(Color::from_rgba8(r, g, b, a as f32 / 255.0))
+}
+
+/// Records clipboard changes on a background thread with its own database
+/// connection; `captured` runs after each new clip.
+#[cfg(windows)]
+fn start_capture(switches: Arc<CaptureOptions>, captured: impl Fn() + Send + 'static) {
+    use std::cell::{Cell, RefCell};
+    let writer: RefCell<Option<Store>> = RefCell::new(None);
+    let inserts = Cell::new(0u32);
+    let options = switches.clone();
+    win::clipboard::start(options, move |cap| {
+        if !switches.on.load(Ordering::Relaxed) {
+            return;
+        }
+        let mut w = writer.borrow_mut();
+        if w.is_none() {
+            *w = Store::open(&dir()).ok();
+        }
+        let Some(store) = w.as_ref() else { return };
+        let now = now_secs();
+        if store.insert(&cap, now).is_err() {
+            return;
+        }
+        inserts.set(inserts.get() + 1);
+        if inserts.get().is_multiple_of(25) {
+            let _ = store.apply_retention(
+                switches.keep_days.load(Ordering::Relaxed),
+                switches.max.load(Ordering::Relaxed),
+                now,
+            );
+        }
+        captured();
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn counts_read_naturally() {
+        assert_eq!(count_label(false, 0, 0), "");
+        assert_eq!(count_label(false, 1, 1), "1 clip");
+        assert_eq!(count_label(false, 5, 5), "5 clips");
+        assert_eq!(count_label(true, 2, 5), "2 of 5");
+    }
+
+    #[test]
+    fn hex_colours() {
+        assert_eq!(
+            parse_hex_color("#fff"),
+            Some(Color::from_rgb8(255, 255, 255))
+        );
+        assert_eq!(
+            parse_hex_color(" #336699 "),
+            Some(Color::from_rgb8(0x33, 0x66, 0x99))
+        );
+        assert_eq!(
+            parse_hex_color("#33669980").map(|c| (c.a * 255.0).round()),
+            Some(128.0)
+        );
+        assert_eq!(parse_hex_color("336699"), None);
+        assert_eq!(parse_hex_color("#12345"), None);
+        assert_eq!(parse_hex_color("#zzz"), None);
+    }
+}

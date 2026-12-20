@@ -13,9 +13,22 @@
 //! theme = dark
 //! # Installed on Windows: look for new versions daily and download them (on or off)
 //! updates = on
+//! # Clipboard history (Windows): record copies, and the key that opens it
+//! clips = on
+//! clips_hotkey = Alt+V
+//! # Where it opens: beam-centre, beam-cursor or drawer
+//! clips_style = beam-centre
+//! # Forget unpinned clips after this many days, and beyond this many (0 = never)
+//! clips_keep_days = 30
+//! clips_max = 5000
+//! # Also record copied images and copied files (on or off)
+//! clips_images = on
+//! clips_files = on
 //! ```
 
 use std::path::PathBuf;
+
+use pixie_clips::PopupStyle;
 
 /// Which colours Pixie uses.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -56,6 +69,35 @@ pub struct Config {
     pub theme: Theme,
     /// Look for new versions and download them in the background.
     pub updates: bool,
+    /// The clipboard history.
+    pub clips: Clips,
+}
+
+/// The clipboard history's settings: the `clips_` keys.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Clips {
+    /// Record copies at all; off also frees the hotkey.
+    pub on: bool,
+    pub hotkey: String,
+    pub style: PopupStyle,
+    pub keep_days: u32,
+    pub max: u32,
+    pub images: bool,
+    pub files: bool,
+}
+
+impl Default for Clips {
+    fn default() -> Self {
+        Clips {
+            on: true,
+            hotkey: "Alt+V".into(),
+            style: PopupStyle::BeamCentre,
+            keep_days: 30,
+            max: 5000,
+            images: true,
+            files: true,
+        }
+    }
 }
 
 impl Default for Config {
@@ -68,6 +110,7 @@ impl Default for Config {
             recent_files: true,
             theme: Theme::Dark,
             updates: true,
+            clips: Clips::default(),
         }
     }
 }
@@ -96,6 +139,45 @@ pub fn save_updates(on: bool) -> std::io::Result<()> {
 /// Saves the theme, keeping the rest of the file as it is.
 pub fn save_theme(theme: Theme) -> std::io::Result<()> {
     save("theme", theme.word())
+}
+
+/// Saves one `clips_` setting (or `clips` itself), keeping the rest of the
+/// file as it is.
+pub fn save_clips(key: &str, value: &str) -> std::io::Result<()> {
+    save(key, value)
+}
+
+/// The word `config.txt` uses for a switch.
+pub fn on_off(on: bool) -> &'static str {
+    if on {
+        "on"
+    } else {
+        "off"
+    }
+}
+
+/// Saves several settings at once (used by the import from Wisp).
+pub fn save_all(pairs: &[(&str, String)]) -> std::io::Result<()> {
+    let path = dir().join("config.txt");
+    let mut text = std::fs::read_to_string(&path).unwrap_or_default();
+    for (k, v) in pairs {
+        text = with_setting(&text, k, v);
+    }
+    std::fs::create_dir_all(dir())?;
+    std::fs::write(path, text)
+}
+
+/// Whether `config.txt` sets `key` at all.
+pub fn has_setting(key: &str) -> bool {
+    let text = std::fs::read_to_string(dir().join("config.txt")).unwrap_or_default();
+    sets(&text, key)
+}
+
+fn sets(text: &str, key: &str) -> bool {
+    text.lines().any(|line| {
+        !line.trim_start().starts_with('#')
+            && line.split_once('=').is_some_and(|(k, _)| k.trim() == key)
+    })
 }
 
 fn save(key: &str, value: &str) -> std::io::Result<()> {
@@ -171,6 +253,37 @@ pub fn parse(text: &str) -> Config {
                     c.theme = t;
                 }
             }
+            ("clips", v) => {
+                if let Some(on) = switch(v) {
+                    c.clips.on = on;
+                }
+            }
+            ("clips_hotkey", v) if !v.is_empty() => c.clips.hotkey = v.to_string(),
+            ("clips_style", v) => {
+                if let Some(s) = PopupStyle::from_word(v) {
+                    c.clips.style = s;
+                }
+            }
+            ("clips_keep_days", v) => {
+                if let Ok(n) = v.parse() {
+                    c.clips.keep_days = n;
+                }
+            }
+            ("clips_max", v) => {
+                if let Ok(n) = v.parse() {
+                    c.clips.max = n;
+                }
+            }
+            ("clips_images", v) => {
+                if let Some(on) = switch(v) {
+                    c.clips.images = on;
+                }
+            }
+            ("clips_files", v) => {
+                if let Some(on) = switch(v) {
+                    c.clips.files = on;
+                }
+            }
             _ => {}
         }
     }
@@ -201,6 +314,26 @@ mod tests {
         for t in Theme::ALL {
             assert_eq!(parse(&with_setting("", "theme", t.word())).theme, t);
         }
+    }
+
+    #[test]
+    fn reads_clipboard_settings() {
+        let d = parse("");
+        assert_eq!(d.clips, Clips::default());
+        let c = parse(
+            "clips = off\nclips_hotkey = Ctrl+Shift+V\nclips_style = drawer\nclips_keep_days = 0\nclips_max = 100\nclips_images = off\nclips_files = no",
+        );
+        assert!(!c.clips.on);
+        assert_eq!(c.clips.hotkey, "Ctrl+Shift+V");
+        assert_eq!(c.clips.style, PopupStyle::Drawer);
+        assert_eq!(c.clips.keep_days, 0);
+        assert_eq!(c.clips.max, 100);
+        assert!(!c.clips.images);
+        assert!(!c.clips.files);
+        let bad = parse("clips_style = sideways\nclips_max = many\nclips_hotkey =");
+        assert_eq!(bad.clips, Clips::default());
+        assert!(sets("clips_max = 3", "clips_max"));
+        assert!(!sets("# clips_max = 3", "clips_max"));
     }
 
     #[test]

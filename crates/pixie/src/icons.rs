@@ -8,7 +8,8 @@
 //! quiet-icons file icon until one arrives, and keeps it where there is none (and outside
 //! Windows, for now).
 //!
-//! A few rows keep a glyph of Pixie's own where neither has one (sums, shut down, sign out).
+//! A few rows keep a glyph of Pixie's own where neither has one (sums, shut down, sign out,
+//! text and code clips).
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -145,7 +146,7 @@ pub fn ui_svg(name: &str) -> Option<&'static str> {
     }
     table!(
         "search", "gear", "globe", "lock", "moon", "refresh", "close", "monitor", "clock",
-        "download", "list"
+        "download", "list", "link", "copy", "star", "pause", "trash"
     )
 }
 
@@ -153,7 +154,9 @@ pub fn ui_svg(name: &str) -> Option<&'static str> {
 const CALC: &str = "M5 9h14 M5 15h14";
 const POWER: &str = "M12 3v8 M7.05 6.05a7 7 0 1 0 9.9 0";
 const SIGN_OUT: &str = "M10 4H5v16h5 M14 8l4 4-4 4 M18 12H9";
-const PROMPT: &str = "M4 17l6-5-6-5 M12 19h8";
+pub const PROMPT: &str = "M4 17l6-5-6-5 M12 19h8";
+/// Lines of text, for text clips.
+pub const TEXT: &str = "M5 7h14 M5 12h14 M5 17h9";
 
 /// The picture for a launcher item.
 pub fn for_item(item: &Item) -> Art {
@@ -185,7 +188,7 @@ pub fn for_item(item: &Item) -> Art {
 
 /// A file: quiet-icons' icon for its kind, or the system's icon for types it doesn't know.
 /// Shortcuts and icon files get their own icon rather than their type's.
-fn for_file(name: &str, target: &Path) -> Art {
+pub fn for_file(name: &str, target: &Path) -> Art {
     let kind = FileKind::of_name(name);
     if kind != FileKind::File {
         return Art::File(kind);
