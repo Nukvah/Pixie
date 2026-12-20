@@ -11,6 +11,8 @@
 //! recent_files = on
 //! # Colours: dark, light, or system (follow Windows' app mode)
 //! theme = dark
+//! # Windows: liquid glass behind the search bar, or the system's blur (on or off)
+//! glass = off
 //! # Installed on Windows: look for new versions daily and download them (on or off)
 //! updates = on
 //! # Clipboard history (Windows): record copies, and the key that opens it
@@ -67,6 +69,8 @@ pub struct Config {
     /// Ask the indexer to favour files changed lately.
     pub recent_files: bool,
     pub theme: Theme,
+    /// Liquid glass behind the search bar instead of the system's blur.
+    pub glass: bool,
     /// Look for new versions and download them in the background.
     pub updates: bool,
     /// The clipboard history.
@@ -109,6 +113,7 @@ impl Default for Config {
             scan_limit: 400_000,
             recent_files: true,
             theme: Theme::Dark,
+            glass: false,
             updates: true,
             clips: Clips::default(),
         }
@@ -134,6 +139,11 @@ pub fn save_hotkey(hotkey: &str) -> std::io::Result<()> {
 /// Saves whether to look for updates, keeping the rest of the file as it is.
 pub fn save_updates(on: bool) -> std::io::Result<()> {
     save("updates", if on { "on" } else { "off" })
+}
+
+/// Saves the liquid glass setting, keeping the rest of the file as it is.
+pub fn save_glass(on: bool) -> std::io::Result<()> {
+    save("glass", on_off(on))
 }
 
 /// Saves the theme, keeping the rest of the file as it is.
@@ -243,6 +253,11 @@ pub fn parse(text: &str) -> Config {
                     c.recent_files = on;
                 }
             }
+            ("glass", v) => {
+                if let Some(on) = switch(v) {
+                    c.glass = on;
+                }
+            }
             ("updates", v) => {
                 if let Some(on) = switch(v) {
                     c.updates = on;
@@ -307,6 +322,8 @@ mod tests {
         assert!(parse("recent_files = maybe").recent_files);
         assert_eq!(d.theme, Theme::Dark, "dark unless set");
         assert!(d.updates, "on unless turned off");
+        assert!(!d.glass, "acrylic unless glass is turned on");
+        assert!(parse("glass = on").glass);
         assert!(!parse("updates = off").updates);
         assert_eq!(parse("theme = Light").theme, Theme::Light);
         assert_eq!(parse("theme = system").theme, Theme::System);
