@@ -5,6 +5,7 @@
 
 mod actions;
 mod autostart;
+mod clips;
 mod config;
 mod files;
 mod hotkey;
@@ -64,6 +65,15 @@ pub enum Mode {
     Copy,
 }
 
+/// Which part of Pixie the popup shows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum View {
+    /// The launcher: apps, settings, commands and files.
+    Launcher,
+    /// The clipboard history.
+    Clips,
+}
+
 /// F2: the query field holds a new name for this result.
 struct Renaming {
     item: Item,
@@ -110,6 +120,26 @@ pub enum Message {
     InstallUpdate,
     /// Settings: look for updates daily, on or off.
     ToggleUpdates(bool),
+    /// The clips popup's search text changed.
+    ClipsEdited(String),
+    /// A clip was clicked: paste it.
+    ClipClicked(usize),
+    /// A filter above the clips was clicked.
+    ClipsFilter(pixie_clips::Filter),
+    ClipsScrolled(f32),
+    /// The window got a new size (the clips popup's depends on the style).
+    Resized(window::Id, Size),
+    /// Settings, Clipboard history: start listening for its hotkey.
+    RecordClipsHotkey,
+    ResetClipsHotkey,
+    ToggleClips(bool),
+    PickClipsStyle(pixie_clips::PopupStyle),
+    ToggleClipsImages(bool),
+    ToggleClipsFiles(bool),
+    PickClipsKeepDays(u32),
+    PickClipsMax(u32),
+    ClearClips,
+    OpenClipsFolder,
 }
 
 #[derive(Clone, Debug)]
@@ -125,10 +155,32 @@ pub enum Outside {
     Update(update::State),
     /// A system icon has loaded; the window draws it.
     Icon,
+    /// A copy was recorded in the clipboard history.
+    Captured,
 }
 
 pub struct App {
     window: window::Id,
+    /// What the popup shows: the launcher or the clipboard history.
+    pub view: View,
+    /// The clipboard history.
+    pub clips: clips::Clips,
+    /// The clipboard history's hotkey, registered now.
+    clips_hotkey: Option<HotKey>,
+    /// As people read it; empty when none is registered.
+    pub clips_hotkey_label: String,
+    pub clips_hotkey_note: Option<settings::Note>,
+    /// Settings is waiting for the clips hotkey (not the launcher's).
+    pub recording_clips: bool,
+    /// Said once in the clips popup (clips brought over from Wisp).
+    clips_notice: Option<String>,
+    /// Height of the window while it shows clips, in logical pixels.
+    clips_height: f32,
+    /// Settings, Clipboard history: what went wrong, or what was done.
+    pub clips_error: Option<String>,
+    pub clips_info: Option<String>,
+    /// For threads started later (recording turned on in Settings).
+    tx: UnboundedSender<Outside>,
     index: Index,
     shown: Shown,
     hidden_at: Option<Instant>,
@@ -221,6 +273,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         return Err("Pixie is still running".into());
     }
+    // Clips and settings a Wisp left on this computer, brought over once.
+    let imported = clips::import::run();
     let cfg = config::load();
     let (tx, rx) = unbounded::<Outside>();
     *OUTSIDE.lock().unwrap() = Some(rx);
@@ -242,7 +296,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }));
     }
 
-    let boot = move || boot(&cfg, tx.clone(), background);
+    let boot = move || boot(&cfg, tx.clone(), background, imported.clone());
     let result = iced::daemon(boot, update, ui::view)
         .title(|app: &App, id| {
             if app.settings == Some(id) {
@@ -273,6 +327,7 @@ fn boot(
     cfg: &config::Config,
     tx: UnboundedSender<Outside>,
     background: bool,
+    imported: Option<String>,
 ) -> (App, Task<Message>) {
     // The global hotkey. Registration fails cleanly if another app owns it.
     // Made here, on the thread that runs the window's message loop, which
@@ -288,9 +343,30 @@ fn boot(
     } else {
         cfg.hotkey.clone()
     };
+    // The clipboard history's hotkey, when it is on and works here.
+    let clips_registered = if !(clips::SUPPORTED && cfg.clips.on) {
+        Ok(None)
+    } else if same_keys(&cfg.clips.hotkey, &cfg.hotkey) {
+        Err(format!("{} already opens the search bar", cfg.clips.hotkey))
+    } else {
+        register(&hotkeys, &cfg.clips.hotkey).map(Some)
+    };
+    let clips_hotkey_note = clips_registered.as_ref().err().map(|e| {
+        eprintln!("pixie: clips hotkey not registered: {e}");
+        settings::Note::Error(format!(
+            "“{}” isn't working: {e}. Pick another one.",
+            cfg.clips.hotkey
+        ))
+    });
+    let clips_hotkey = clips_registered.ok().flatten();
+    let clips_hotkey_label = if clips_hotkey.is_some() {
+        cfg.clips.hotkey.clone()
+    } else {
+        String::new()
+    };
     let tray = {
         let tx = tx.clone();
-        match tray::Tray::new(&hotkey_label, move |pick| {
+        match tray::Tray::new(&hotkey_label, &clips_hotkey_label, move |pick| {
             let _ = tx.unbounded_send(Outside::Tray(pick));
         }) {
             Ok(t) => Some(t),
@@ -334,6 +410,7 @@ fn boot(
     if !indexer {
         let (scan_tx, scan_rx) = mpsc::channel();
         sources::scan_home(scan_tx, cfg.scan_limit);
+        let tx = tx.clone();
         std::thread::spawn(move || {
             for batch in scan_rx {
                 let _ = tx.unbounded_send(Outside::Scanned(batch));
@@ -342,9 +419,28 @@ fn boot(
         });
     }
 
+    let mut clips = clips::Clips::new(cfg.clips.clone());
+    {
+        let tx = tx.clone();
+        clips.start(move || {
+            let _ = tx.unbounded_send(Outside::Captured);
+        });
+    }
+
     let (id, open) = window::open(ui::window_settings());
     let mut app = App {
         window: id,
+        view: View::Launcher,
+        clips,
+        clips_hotkey,
+        clips_hotkey_label,
+        clips_hotkey_note,
+        recording_clips: false,
+        clips_notice: imported,
+        clips_height: pixie_clips::placement::BEAM_HEIGHT,
+        clips_error: None,
+        clips_info: None,
+        tx: tx.clone(),
         index,
         shown: Shown::Nothing,
         hidden_at: None,
@@ -392,6 +488,7 @@ fn boot(
         update_error: None,
         updated_to: update::just_updated(),
     };
+    clips::flow::sync_tray(&app);
     // Before the window exists, so its blur gets the right tint.
     ui::set_light(theme::is_light(app.theme, app.system_light));
 
@@ -405,6 +502,8 @@ fn boot(
             "“{}” isn't working: {e}. Pick another one.",
             cfg.hotkey
         )));
+        task = task.chain(open_settings(&mut app));
+    } else if app.clips_hotkey_note.is_some() {
         task = task.chain(open_settings(&mut app));
     } else if !background {
         task = task.chain(show(&mut app));
@@ -425,6 +524,7 @@ fn subscription(_: &App) -> Subscription<Message> {
             Event::Window(window::Event::Focused) => Some(Message::Focused(id)),
             Event::Window(window::Event::Unfocused) => Some(Message::FocusLost(id)),
             Event::Window(window::Event::CloseRequested) => Some(Message::CloseRequested(id)),
+            Event::Window(window::Event::Resized(size)) => Some(Message::Resized(id, size)),
             _ => None,
         }),
         #[cfg(not(windows))]
@@ -443,6 +543,26 @@ fn register(hotkeys: &GlobalHotKeyManager, text: &str) -> Result<HotKey, String>
         }
         e => e.to_string(),
     })
+}
+
+/// Whether two hotkeys written as text are the same keys.
+fn same_keys(a: &str, b: &str) -> bool {
+    match (hotkey::parse(a), hotkey::parse(b)) {
+        (Some(x), Some(y)) => x.id() == y.id(),
+        _ => a.eq_ignore_ascii_case(b),
+    }
+}
+
+/// Registers a hotkey for `which`, refusing the keys the other part uses.
+fn register_other(app: &App, text: &str, which: View) -> Result<HotKey, String> {
+    let other = match which {
+        View::Launcher => (&app.clips_hotkey_label, "the clipboard history"),
+        View::Clips => (&app.hotkey_label, "the search bar"),
+    };
+    if !other.0.is_empty() && same_keys(text, other.0) {
+        return Err(format!("{text} already opens {}", other.1));
+    }
+    register(&app.hotkeys, text)
 }
 
 fn outside() -> impl Stream<Item = Outside> {
@@ -467,7 +587,9 @@ fn update(app: &mut App, msg: Message) -> Task<Message> {
             Task::batch([resize(app), scroll_to(0.0)])
         }
         Message::Key(id, key, physical, mods) => {
-            if id == app.window {
+            if id == app.window && app.view == View::Clips {
+                clips::flow::on_key(app, key, mods)
+            } else if id == app.window {
                 on_key(app, key, mods)
             } else if Some(id) == app.settings {
                 on_settings_key(app, key, physical, mods)
@@ -495,13 +617,80 @@ fn update(app: &mut App, msg: Message) -> Task<Message> {
         Message::CloseRequested(id) if Some(id) == app.settings => close_settings(app),
         Message::CloseRequested(_) => Task::none(),
         Message::RecordHotkey => {
+            stop_recording(app);
             // Free the current hotkey, so pressing it again can be recorded
             // instead of opening the search bar.
             if let Some(h) = app.hotkey {
                 let _ = app.hotkeys.unregister(h);
             }
             app.recording = true;
+            app.recording_clips = false;
             app.hotkey_note = None;
+            Task::none()
+        }
+        Message::RecordClipsHotkey => {
+            stop_recording(app);
+            if let Some(h) = app.clips_hotkey {
+                let _ = app.hotkeys.unregister(h);
+            }
+            app.recording = true;
+            app.recording_clips = true;
+            app.clips_hotkey_note = None;
+            Task::none()
+        }
+        Message::ResetClipsHotkey => {
+            set_clips_hotkey(app, &config::Clips::default().hotkey);
+            Task::none()
+        }
+        Message::ClipsEdited(text) => clips::flow::edited(app, text),
+        Message::ClipClicked(row) => clips::flow::clicked(app, row),
+        Message::ClipsFilter(f) => clips::flow::pick_filter(app, f),
+        Message::ClipsScrolled(y) => {
+            app.clips.scroll = y;
+            Task::none()
+        }
+        Message::Resized(id, size) => {
+            if id == app.window && app.view == View::Clips {
+                app.clips_height = size.height;
+            }
+            Task::none()
+        }
+        Message::ToggleClips(on) => {
+            clips::flow::toggle_on(app, on);
+            Task::none()
+        }
+        Message::PickClipsStyle(s) => {
+            clips::flow::pick_style(app, s);
+            Task::none()
+        }
+        Message::ToggleClipsImages(on) => {
+            clips::flow::toggle_images(app, on);
+            Task::none()
+        }
+        Message::ToggleClipsFiles(on) => {
+            clips::flow::toggle_files(app, on);
+            Task::none()
+        }
+        Message::PickClipsKeepDays(d) => {
+            clips::flow::pick_keep_days(app, d);
+            Task::none()
+        }
+        Message::PickClipsMax(n) => {
+            clips::flow::pick_max(app, n);
+            Task::none()
+        }
+        Message::ClearClips => {
+            clips::flow::clear_history(app);
+            Task::none()
+        }
+        Message::OpenClipsFolder => {
+            clips::flow::open_folder(app);
+            Task::none()
+        }
+        Message::Outside(Outside::Captured) => clips::flow::captured(app),
+        Message::Outside(Outside::Tray(tray::Pick::Clips)) => clips::flow::show(app),
+        Message::Outside(Outside::Tray(tray::Pick::Pause)) => {
+            clips::flow::toggle_pause(app);
             Task::none()
         }
         Message::CancelHotkey => {
@@ -545,9 +734,11 @@ fn update(app: &mut App, msg: Message) -> Task<Message> {
             resize(app)
         }
         Message::Outside(Outside::Hotkey(id)) => {
-            if Some(id) != app.hotkey.map(|h| h.id()) {
+            if Some(id) == app.clips_hotkey.map(|h| h.id()) {
+                clips::flow::toggle(app)
+            } else if Some(id) != app.hotkey.map(|h| h.id()) {
                 Task::none()
-            } else if app.visible {
+            } else if app.visible && app.view == View::Launcher {
                 hide(app)
             } else {
                 show(app)
@@ -693,9 +884,13 @@ fn on_settings_key(app: &mut App, key: Key, physical: Physical, mods: Modifiers)
     }
     match hotkey::from_press(&physical, mods) {
         hotkey::Pressed::Modifier => {}
+        hotkey::Pressed::Rejected(why) if app.recording_clips => {
+            app.clips_hotkey_note = Some(settings::Note::Error(why.into()));
+        }
         hotkey::Pressed::Rejected(why) => {
             app.hotkey_note = Some(settings::Note::Error(why.into()));
         }
+        hotkey::Pressed::Hotkey(text) if app.recording_clips => set_clips_hotkey(app, &text),
         hotkey::Pressed::Hotkey(text) => set_hotkey(app, &text),
     }
     Task::none()
@@ -707,7 +902,7 @@ fn set_hotkey(app: &mut App, text: &str) {
     if let Some(h) = app.hotkey {
         let _ = app.hotkeys.unregister(h);
     }
-    match register(&app.hotkeys, text) {
+    match register_other(app, text, View::Launcher) {
         Ok(h) => {
             app.hotkey = Some(h);
             app.hotkey_label = text.to_string();
@@ -736,11 +931,75 @@ fn set_hotkey(app: &mut App, text: &str) {
     }
 }
 
+/// The clipboard history's hotkey, as [`set_hotkey`] for the launcher's.
+fn set_clips_hotkey(app: &mut App, text: &str) {
+    if let Some(h) = app.clips_hotkey.take() {
+        let _ = app.hotkeys.unregister(h);
+    }
+    let result = if app.clips.settings.on {
+        register_other(app, text, View::Clips).map(Some)
+    } else {
+        // Off: only saved, registered when it is turned on.
+        Ok(None)
+    };
+    match result {
+        Ok(h) => {
+            app.clips_hotkey = h;
+            app.clips.settings.hotkey = text.to_string();
+            app.clips_hotkey_label = if h.is_some() {
+                text.to_string()
+            } else {
+                String::new()
+            };
+            app.recording = false;
+            app.recording_clips = false;
+            app.clips_hotkey_note = Some(match config::save_clips("clips_hotkey", text) {
+                Ok(()) => settings::Note::Info(format!(
+                    "Saved. Press {text} in any app to see what you copied."
+                )),
+                Err(e) => settings::Note::Error(format!("Works now, but couldn't be saved: {e}")),
+            });
+            clips::flow::sync_tray(app);
+        }
+        Err(e) => {
+            app.clips_hotkey_note = Some(settings::Note::Error(format!(
+                "{}. Try another one.",
+                capitalise(&e)
+            )));
+            if app.recording {
+                return;
+            }
+            restore_clips_hotkey(app);
+        }
+    }
+}
+
 /// Stops listening for a new hotkey and brings the old one back.
 fn stop_recording(app: &mut App) {
     if app.recording {
         app.recording = false;
-        restore_hotkey(app);
+        if std::mem::take(&mut app.recording_clips) {
+            restore_clips_hotkey(app);
+        } else {
+            restore_hotkey(app);
+        }
+    }
+}
+
+fn restore_clips_hotkey(app: &mut App) {
+    if !app.clips.settings.on {
+        return;
+    }
+    let label = app.clips.settings.hotkey.clone();
+    match register_other(app, &label, View::Clips) {
+        Ok(h) => {
+            app.clips_hotkey = Some(h);
+            app.clips_hotkey_label = label;
+        }
+        Err(_) => {
+            app.clips_hotkey = None;
+            app.clips_hotkey_label.clear();
+        }
     }
 }
 
@@ -781,6 +1040,9 @@ fn open_settings(app: &mut App) -> Task<Message> {
 fn close_settings(app: &mut App) -> Task<Message> {
     stop_recording(app);
     app.hotkey_note = None;
+    app.clips_hotkey_note = None;
+    app.clips_error = None;
+    app.clips_info = None;
     match app.settings.take() {
         Some(id) => window::close(id),
         None => Task::none(),
@@ -874,6 +1136,10 @@ fn focus_input() -> Task<Message> {
 
 /// Sizes the window to what it shows.
 fn resize(app: &mut App) -> Task<Message> {
+    // The clips popup's size comes from its style, not from rows.
+    if app.view == View::Clips {
+        return Task::none();
+    }
     let height = ui::window_height(app);
     if height == app.height {
         return Task::none();
@@ -883,6 +1149,11 @@ fn resize(app: &mut App) -> Task<Message> {
 }
 
 fn show(app: &mut App) -> Task<Message> {
+    if app.view != View::Launcher {
+        app.view = View::Launcher;
+        // Sized again: the clips popup had its own size.
+        app.height = 0.0;
+    }
     drop_rename(app);
     app.notice = None;
     let stale = app.hidden_at.is_none_or(|t| t.elapsed() > KEEP_QUERY);

@@ -2,6 +2,7 @@
 name = "pixie-indexer"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 description = "Pixie's indexer service: keeps every file name on the computer's drives in memory and answers the launcher's searches"
 
 [dependencies]

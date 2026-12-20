@@ -2,6 +2,7 @@
 name = "pixie-index"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 description = "The whole-drive name index behind Pixie: compact in-memory store, live edits and per-keystroke search"
 
 [dependencies]
