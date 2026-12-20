@@ -11,12 +11,13 @@
 //!   --plain          flat panel, no screen copy (to compare memory)
 //!   --live           copy and redraw ~30 times a second; the window is left
 //!                    out of screen captures so it doesn't copy itself
-//!   --edge=squircle  the first edge (Snell's law over a rounded bezel)
-//!                    instead of the strength x ratio^8 one
+//!   --look=N         start on look N (1-6, see below); default 2
 //!   --trim           when hidden, hand unused pages back to Windows
 //!   --cycle          open 6 s, hide 10 s, reopen 6 s, then quit, printing
 //!                    memory every second with what state it was in
-//! Keys: H hides for 10 s, Esc quits. With the `gpu` feature, ICED_BACKEND=wgpu
+//! Keys: 1-6 switch looks (Snell bezel, thin rim, the kit's exact map, subtle,
+//! frosted, clear rim only), - and + (or [ ]) weaken or strengthen the bend, B steps
+//! the frost, H hides for 10 s, Esc quits. With the `gpu` feature, ICED_BACKEND=wgpu
 //! picks the GPU renderer.
 
 mod memory;
@@ -40,12 +41,13 @@ struct Options {
     live: bool,
     trim: bool,
     cycle: bool,
-    edge: glass::Edge,
 }
 
 struct App {
     options: Options,
     prepared: glass::Prepared,
+    /// The last screen copy, kept so a new look can be drawn over it.
+    backdrop: Vec<u8>,
     /// Physical position of the window on screen.
     origin: (i32, i32),
     background: Option<image::Handle>,
@@ -67,6 +69,9 @@ enum Message {
     RawId(u64),
     Second,
     Frame,
+    Look(usize),
+    Stronger(bool),
+    Frost,
     Hide,
     Show,
     Close,
@@ -80,8 +85,12 @@ fn main() -> iced::Result {
         live: has("--live"),
         trim: has("--trim"),
         cycle: has("--cycle"),
-        edge: if has("--edge=squircle") { glass::Edge::Squircle } else { glass::Edge::Power8 },
     };
+    let first_look = args
+        .iter()
+        .find_map(|a| a.strip_prefix("--look=")?.parse::<usize>().ok())
+        .and_then(|n| glass::PRESETS.get(n.wrapping_sub(1)).copied())
+        .unwrap_or(glass::PRESETS[1]);
 
     screen::make_dpi_aware();
     let scale = screen::scale();
@@ -101,7 +110,8 @@ fn main() -> iced::Result {
     };
     let mut app = App {
         options,
-        prepared: glass::Prepared::new(shape, options.edge),
+        prepared: glass::Prepared::new(shape, first_look),
+        backdrop: Vec::new(),
         origin,
         background: None,
         logical: Size::new(width as f32 / scale, height as f32 / scale),
@@ -116,9 +126,9 @@ fn main() -> iced::Result {
     };
     app.redraw();
     println!(
-        "mode={} edge={:?} trim={} {}x{} px at {:.2}x, first image in {:.1} ms",
+        "mode={} look={} trim={} {}x{} px at {:.2}x, first image in {:.1} ms",
         app.mode(),
-        options.edge,
+        first_look.name,
         options.trim,
         width,
         height,
@@ -156,14 +166,31 @@ impl App {
     fn redraw(&mut self) {
         let started = Instant::now();
         let shape = *self.prepared.shape();
-        let pixels = if self.options.plain {
+        if !self.options.plain {
+            self.backdrop = screen::capture(self.origin.0, self.origin.1, shape.width, shape.height);
+        }
+        self.paint(started);
+    }
+
+    /// Draws the glass over the last screen copy.
+    fn paint(&mut self, started: Instant) {
+        let shape = *self.prepared.shape();
+        let pixels = if self.options.plain || self.backdrop.is_empty() {
             glass::plain(&shape)
         } else {
-            let backdrop = screen::capture(self.origin.0, self.origin.1, shape.width, shape.height);
-            self.prepared.render(&backdrop)
+            self.prepared.render(&self.backdrop)
         };
         self.background = Some(image::Handle::from_rgba(shape.width, shape.height, pixels));
         self.last_ms = started.elapsed().as_secs_f64() * 1000.0;
+    }
+
+    /// Switches to another look and redraws it at once.
+    fn restyle(&mut self, look: glass::Look) {
+        self.prepared = glass::Prepared::new(*self.prepared.shape(), look);
+        println!("look: {} (bend x{:.2}, frost {:.1} px)", look.name, look.strength, look.blur);
+        if !self.hidden {
+            self.paint(Instant::now());
+        }
     }
 
     fn hide(&mut self) -> Task<Message> {
@@ -173,8 +200,9 @@ impl App {
         }
         self.hidden = true;
         self.phase = "hidden";
-        // Nothing to draw while hidden: let go of the image.
+        // Nothing to draw while hidden: let go of the image and the copy.
         self.background = None;
+        self.backdrop = Vec::new();
         let hide = window::set_mode(id, window::Mode::Hidden);
         let back = Task::perform(async { std::thread::sleep(HIDDEN_FOR) }, |_| Message::Show);
         if self.options.cycle {
@@ -237,6 +265,27 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
             }
             Task::none()
         }
+        Message::Look(n) => {
+            app.restyle(glass::PRESETS[n]);
+            Task::none()
+        }
+        Message::Stronger(up) => {
+            let mut look = *app.prepared.look();
+            look.strength *= if up { 1.25 } else { 0.8 };
+            app.restyle(look);
+            Task::none()
+        }
+        Message::Frost => {
+            let mut look = *app.prepared.look();
+            look.blur = match look.blur {
+                b if b < 1.0 => 1.5,
+                b if b < 3.0 => 4.0,
+                b if b < 8.0 => 12.0,
+                _ => 0.0,
+            };
+            app.restyle(look);
+            Task::none()
+        }
         Message::Hide => app.hide(),
         Message::Show => app.show(),
         Message::Close => iced::exit(),
@@ -250,7 +299,13 @@ fn view(app: &App) -> Element<'_, Message> {
     let ink = Color::from_rgba8(255, 255, 255, 0.95);
     let info = column![
         text("Pixie liquid glass test").size(22).color(ink),
-        text(format!("{} · {:?} edge", app.mode(), app.options.edge)).size(14).color(ink),
+        text({
+            let look = app.prepared.look();
+            format!("{} · {} · bend x{:.2} · frost {:.1} px", app.mode(), look.name, look.strength, look.blur)
+        })
+        .size(14)
+        .color(ink),
+        text("1-6 looks · - + bend · B frost · H hide · Esc quit").size(13).color(ink),
         text(format!("last image {:.1} ms", app.last_ms)).size(14).color(ink),
         text(app.memory.to_string()).size(14).color(ink),
         button(text("Hide for 10 s (H)").size(13)).on_press(Message::Hide),
@@ -284,6 +339,13 @@ fn subscription(app: &App) -> Subscription<Message> {
                 iced::Event::Keyboard(Event::KeyPressed { key, .. }) => match key.as_ref() {
                     Key::Named(Named::Escape) => Some(Message::Close),
                     Key::Character("h") => Some(Message::Hide),
+                    Key::Character("b") => Some(Message::Frost),
+                    Key::Character("[" | "-") => Some(Message::Stronger(false)),
+                    Key::Character("]" | "+" | "=") => Some(Message::Stronger(true)),
+                    Key::Character(c) => match c.parse::<usize>() {
+                        Ok(n @ 1..=6) => Some(Message::Look(n - 1)),
+                        _ => None,
+                    },
                     _ => None,
                 },
                 _ => None,

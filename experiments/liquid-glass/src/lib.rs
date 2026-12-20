@@ -79,6 +79,26 @@ pub mod glass {
         table
     }
 
+    /// The kit's `createRefractionMap`, per pixel: toward the centre, by
+    /// strength x ratio^8 x a share of the panel's own width and height,
+    /// faded only across the outline.
+    fn kit_offset(shape: &Shape, strength: f32, fx: f32, fy: f32, d: f32) -> (f32, f32) {
+        /// The kit's strength, as a share of the panel's size.
+        const SHARE: f32 = 0.05;
+        let pw = shape.width as f32 - 2.0 * shape.inset;
+        let ph = shape.height as f32 - 2.0 * shape.inset;
+        let (px, py) = (fx - shape.width as f32 / 2.0, fy - shape.height as f32 / 2.0);
+        let ratio = (1.0 - d.abs() / (pw.min(ph) / 2.0)).clamp(0.0, 1.0);
+        let fade = {
+            let s = shape.scale;
+            let t = ((d - 1.5 * s) / (-0.5 * s - 1.5 * s)).clamp(0.0, 1.0);
+            t * t * (3.0 - 2.0 * t)
+        };
+        let len = (px * px + py * py).sqrt().max(1e-4);
+        let k = SHARE * strength * ratio.powi(8) * fade;
+        (-px / len * k * pw, -py / len * k * ph)
+    }
+
     fn sample(img: &[u8], w: u32, h: u32, x: f32, y: f32, channel: usize) -> f32 {
         let x = x.clamp(0.0, w as f32 - 1.001);
         let y = y.clamp(0.0, h as f32 - 1.001);
@@ -131,13 +151,42 @@ pub mod glass {
     pub enum Edge {
         /// Light through a rounded (squircle) bezel, by Snell's law.
         Squircle,
-        /// strength x ratio^8 over the whole panel, as the MIT React kit
-        /// does: the middle stays flat and a thin rim bends hard.
+        /// strength x ratio^8 over the whole panel, pulled in square to the
+        /// nearest edge: the middle stays flat and a thin rim bends hard.
         Power8,
+        /// The MIT React kit's map exactly: ratio^8, pulled toward the
+        /// panel's centre, strength a share of the panel's width and height,
+        /// full bend right up to the edge.
+        Kit,
+        /// No bend at all.
+        Flat,
     }
 
+    /// One way the glass can look.
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    pub struct Look {
+        pub name: &'static str,
+        pub edge: Edge,
+        /// Multiplies the edge's bend.
+        pub strength: f32,
+        /// Frost: blur radius in logical pixels (0 = clear).
+        pub blur: f32,
+        /// Milky tint, 0..1.
+        pub tint: f32,
+    }
+
+    /// The looks keys 1-6 switch between.
+    pub const PRESETS: [Look; 6] = [
+        Look { name: "Snell bezel", edge: Edge::Squircle, strength: 1.0, blur: 1.5, tint: 0.10 },
+        Look { name: "Thin rim (ratio^8)", edge: Edge::Power8, strength: 1.0, blur: 1.5, tint: 0.10 },
+        Look { name: "Kit's exact map", edge: Edge::Kit, strength: 1.0, blur: 1.5, tint: 0.10 },
+        Look { name: "Subtle", edge: Edge::Power8, strength: 0.4, blur: 4.0, tint: 0.14 },
+        Look { name: "Frosted", edge: Edge::Flat, strength: 0.0, blur: 12.0, tint: 0.18 },
+        Look { name: "Clear rim only", edge: Edge::Flat, strength: 0.0, blur: 0.0, tint: 0.06 },
+    ];
+
     /// Bend for every distance from the edge, one entry per pixel.
-    fn bend_lookup(shape: &Shape, edge: Edge) -> Vec<f32> {
+    fn bend_lookup(shape: &Shape, edge: Edge, strength: f32) -> Vec<f32> {
         let half = (shape.width.min(shape.height) as f32 / 2.0 - shape.inset).max(1.0);
         let len = half.ceil() as usize + 2;
         match edge {
@@ -147,15 +196,17 @@ pub mod glass {
                     .map(|d| {
                         let across = d as f32 / shape.bezel;
                         if across < 1.0 {
-                            table[((across * STEPS as f32) as usize).min(STEPS - 1)]
+                            strength * table[((across * STEPS as f32) as usize).min(STEPS - 1)]
                         } else {
                             0.0
                         }
                     })
                     .collect()
             }
+            // Bent per pixel in `rows`; nothing to look up.
+            Edge::Kit | Edge::Flat => vec![0.0; len],
             Edge::Power8 => {
-                let strength = 26.0 * shape.scale;
+                let strength = strength * 26.0 * shape.scale;
                 let fade = 2.0 * shape.scale;
                 (0..len)
                     .map(|d| {
@@ -171,12 +222,17 @@ pub mod glass {
     /// Everything that depends only on the shape, worked out once.
     pub struct Prepared {
         shape: Shape,
+        look: Look,
         bend: Vec<f32>,
     }
 
     impl Prepared {
-        pub fn new(shape: Shape, edge: Edge) -> Self {
-            Self { bend: bend_lookup(&shape, edge), shape }
+        pub fn new(shape: Shape, look: Look) -> Self {
+            Self { bend: bend_lookup(&shape, look.edge, look.strength), shape, look }
+        }
+
+        pub fn look(&self) -> &Look {
+            &self.look
         }
 
         pub fn shape(&self) -> &Shape {
@@ -188,7 +244,8 @@ pub mod glass {
         pub fn render(&self, backdrop: &[u8]) -> Vec<u8> {
             let shape = &self.shape;
             let (w, h) = (shape.width, shape.height);
-            let frosted = blur(backdrop, w, h, (1.5 * shape.scale).round().max(1.0) as usize);
+            let radius = (self.look.blur * shape.scale).round() as usize;
+            let frosted = if radius == 0 { backdrop.to_vec() } else { blur(backdrop, w, h, radius) };
             let mut out = vec![0u8; backdrop.len()];
             let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).min(16);
             let rows_per = (h as usize).div_ceil(threads);
@@ -232,14 +289,22 @@ pub mod glass {
                     let mut glass = [0f32; 3];
                     if cover > 0.0 {
                         let depth = (-d).max(0.0);
-                        let bend = self.bend[(depth as usize).min(self.bend.len() - 1)];
-                        let (bx, by) = bend_direction(shape, fx, fy);
+                        // How far the view moves, in x and y.
+                        let (mx, my) = match self.look.edge {
+                            Edge::Kit => kit_offset(shape, self.look.strength, fx, fy, d),
+                            _ => {
+                                let bend = self.bend[(depth as usize).min(self.bend.len() - 1)];
+                                let (bx, by) = bend_direction(shape, fx, fy);
+                                (-bx * bend, -by * bend)
+                            }
+                        };
                         for c in 0..3 {
-                            let pull = bend * DISPERSION[c];
-                            glass[c] = sample(frosted, w, h, fx - 0.5 - bx * pull, fy - 0.5 - by * pull, c);
+                            let k = DISPERSION[c];
+                            glass[c] = sample(frosted, w, h, fx - 0.5 + mx * k, fy - 0.5 + my * k, c);
                         }
+                        let tint = self.look.tint;
                         for g in glass.iter_mut() {
-                            *g = *g * 0.90 + 255.0 * 0.10;
+                            *g = *g * (1.0 - tint) + 255.0 * tint;
                         }
                         let facing = (gx * lx + gy * ly).abs();
                         if depth < rim * 2.0 {
