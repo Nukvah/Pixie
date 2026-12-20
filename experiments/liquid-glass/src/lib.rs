@@ -1,0 +1,222 @@
+//! The glass itself: plain CPU code on RGBA buffers, no GPU.
+//!
+//! The panel is a rounded rectangle described by a signed distance function
+//! (negative inside). Near its edge the glass curves down like a lens; how far
+//! a pixel's view is bent depends only on how far it is from the edge, so the
+//! bend is worked out once into a small table and each pixel does a lookup
+//! plus three samples of the backdrop (one per colour, which gives the fringes).
+
+pub mod glass {
+    /// Where the panel sits in the window, in physical pixels.
+    #[derive(Debug, Clone, Copy)]
+    pub struct Shape {
+        pub width: u32,
+        pub height: u32,
+        /// Gap between the window edge and the panel (room for the shadow).
+        pub inset: f32,
+        pub radius: f32,
+        /// Width of the curved band along the edge.
+        pub bezel: f32,
+        pub scale: f32,
+    }
+
+    /// Steps in the bend table.
+    const STEPS: usize = 128;
+    /// Refractive index of the glass.
+    const IOR: f32 = 1.5;
+    /// Extra bend per colour, for the fringes (red, green, blue).
+    const DISPERSION: [f32; 3] = [0.90, 1.0, 1.10];
+
+    /// Distance from the rounded rectangle (negative inside) and the
+    /// outward direction at that point.
+    fn sdf(shape: &Shape, px: f32, py: f32) -> (f32, f32, f32) {
+        let cx = shape.width as f32 / 2.0;
+        let cy = shape.height as f32 / 2.0;
+        let bx = cx - shape.inset;
+        let by = cy - shape.inset;
+        let (dx, dy) = (px - cx, py - cy);
+        let (sx, sy) = (dx.signum(), dy.signum());
+        let qx = dx.abs() - bx + shape.radius;
+        let qy = dy.abs() - by + shape.radius;
+        if qx > 0.0 && qy > 0.0 {
+            let len = (qx * qx + qy * qy).sqrt();
+            (len - shape.radius, sx * qx / len, sy * qy / len)
+        } else if qx > qy {
+            (qx - shape.radius, sx, 0.0)
+        } else {
+            (qy - shape.radius, 0.0, sy)
+        }
+    }
+
+    /// How far (in pixels) the view is pulled inwards at each step across
+    /// the bezel, from the outer edge (0) to where the glass turns flat.
+    fn bend_table(bezel: f32) -> [f32; STEPS] {
+        let mut table = [0.0; STEPS];
+        let thickness = bezel; // as tall as the bezel is wide: a round edge
+        for (i, slot) in table.iter_mut().enumerate() {
+            let x = ((i as f32 + 0.5) / STEPS as f32).clamp(1e-3, 1.0);
+            // Squircle edge profile: steep at the rim, flat inside.
+            let h = (1.0 - (1.0 - x).powi(4)).powf(0.25);
+            let dh = (1.0 - x).powi(3) * (1.0 - (1.0 - x).powi(4)).powf(-0.75);
+            let tilt = (dh * thickness / bezel).atan();
+            let inside = (tilt.sin() / IOR).asin();
+            let height = h * thickness + 0.25 * thickness;
+            *slot = height * (tilt - inside).tan();
+        }
+        table
+    }
+
+    fn sample(img: &[u8], w: u32, h: u32, x: f32, y: f32, channel: usize) -> f32 {
+        let x = x.clamp(0.0, w as f32 - 1.001);
+        let y = y.clamp(0.0, h as f32 - 1.001);
+        let (x0, y0) = (x as usize, y as usize);
+        let (fx, fy) = (x - x0 as f32, y - y0 as f32);
+        let at = |xx: usize, yy: usize| img[(yy * w as usize + xx) * 4 + channel] as f32;
+        let top = at(x0, y0) * (1.0 - fx) + at(x0 + 1, y0) * fx;
+        let bottom = at(x0, y0 + 1) * (1.0 - fx) + at(x0 + 1, y0 + 1) * fx;
+        top * (1.0 - fy) + bottom * fy
+    }
+
+    /// A light box blur (two passes), for the frost inside the glass.
+    fn blur(src: &[u8], w: u32, h: u32, radius: usize) -> Vec<u8> {
+        let (w, h) = (w as usize, h as usize);
+        let mut a = src.to_vec();
+        let mut b = vec![0u8; src.len()];
+        for _ in 0..2 {
+            box_pass(&a, &mut b, w, h, radius, true);
+            box_pass(&b, &mut a, w, h, radius, false);
+        }
+        a
+    }
+
+    fn box_pass(src: &[u8], dst: &mut [u8], w: usize, h: usize, r: usize, horizontal: bool) {
+        let (lines, len) = if horizontal { (h, w) } else { (w, h) };
+        let idx = |line: usize, i: usize| if horizontal { (line * w + i) * 4 } else { (i * w + line) * 4 };
+        let n = (2 * r + 1) as u32;
+        for line in 0..lines {
+            for c in 0..3 {
+                let mut sum: u32 = 0;
+                for k in 0..=2 * r {
+                    let i = k.saturating_sub(r).min(len - 1);
+                    sum += src[idx(line, i) + c] as u32;
+                }
+                for i in 0..len {
+                    dst[idx(line, i) + c] = (sum / n) as u8;
+                    let out = i.saturating_sub(r);
+                    let inn = (i + r + 1).min(len - 1);
+                    sum = sum + src[idx(line, inn) + c] as u32 - src[idx(line, out) + c] as u32;
+                }
+            }
+            for i in 0..len {
+                dst[idx(line, i) + 3] = 255;
+            }
+        }
+    }
+
+    /// The glass over `backdrop` (RGBA, same size as the window).
+    pub fn render(shape: &Shape, backdrop: &[u8]) -> Vec<u8> {
+        let (w, h) = (shape.width, shape.height);
+        let table = bend_table(shape.bezel);
+        let frosted = blur(backdrop, w, h, (1.5 * shape.scale).round().max(1.0) as usize);
+        let mut out = vec![0u8; backdrop.len()];
+
+        // Light comes from the top left; the rim also catches it bottom right.
+        let (lx, ly) = (-0.6f32, -0.8f32);
+        let shadow_sigma = 12.0 * shape.scale;
+        let shadow_drop = 6.0 * shape.scale;
+        let rim = 1.5 * shape.scale;
+
+        for py in 0..h {
+            for px in 0..w {
+                let (fx, fy) = (px as f32 + 0.5, py as f32 + 0.5);
+                let i = ((py * w + px) * 4) as usize;
+                let (d, gx, gy) = sdf(shape, fx, fy);
+
+                // Outside: the backdrop as it is, darkened by a soft shadow.
+                let mut outside = [0f32; 3];
+                let (sd, _, _) = sdf(shape, fx, fy - shadow_drop);
+                let shade = 1.0 - 0.28 * (-(sd.max(0.0).powi(2)) / (2.0 * shadow_sigma * shadow_sigma)).exp();
+                for c in 0..3 {
+                    outside[c] = backdrop[i + c] as f32 * shade;
+                }
+
+                let cover = (0.5 - d).clamp(0.0, 1.0);
+                let mut glass = [0f32; 3];
+                if cover > 0.0 {
+                    let depth = -d; // distance in from the edge
+                    let across = depth / shape.bezel;
+                    let bend = if across < 1.0 {
+                        let k = ((across.max(0.0) * STEPS as f32) as usize).min(STEPS - 1);
+                        table[k]
+                    } else {
+                        0.0
+                    };
+                    for c in 0..3 {
+                        let pull = bend * DISPERSION[c];
+                        glass[c] = sample(&frosted, w, h, fx - 0.5 - gx * pull, fy - 0.5 - gy * pull, c);
+                    }
+                    // A milky tint and a slight lift.
+                    for g in glass.iter_mut() {
+                        *g = *g * 0.90 + 255.0 * 0.10;
+                    }
+                    // Bright rim, strongest where the edge faces the light.
+                    let facing = (gx * lx + gy * ly).abs();
+                    if depth < rim * 2.0 {
+                        let edge = (1.0 - (depth / (rim * 2.0)).clamp(0.0, 1.0)).powi(2);
+                        let glint = edge * (0.25 + 0.75 * facing.powf(1.5));
+                        for g in glass.iter_mut() {
+                            *g += (255.0 - *g) * glint;
+                        }
+                    }
+                    // Soft glow inside the curved band.
+                    if across < 1.0 {
+                        let glow = 0.18 * (1.0 - across).powi(2) * facing;
+                        for g in glass.iter_mut() {
+                            *g += (255.0 - *g) * glow;
+                        }
+                    }
+                }
+
+                for c in 0..3 {
+                    let v = glass[c] * cover + outside[c] * (1.0 - cover);
+                    out[i + c] = v.round().clamp(0.0, 255.0) as u8;
+                }
+                out[i + 3] = 255;
+            }
+        }
+        out
+    }
+
+    /// The same window with a flat grey panel and no screen copy.
+    pub fn plain(shape: &Shape) -> Vec<u8> {
+        let (w, h) = (shape.width, shape.height);
+        let mut out = vec![0u8; (w * h * 4) as usize];
+        for py in 0..h {
+            for px in 0..w {
+                let (d, _, _) = sdf(shape, px as f32 + 0.5, py as f32 + 0.5);
+                let cover = (0.5 - d).clamp(0.0, 1.0);
+                let v = (60.0 * cover + 25.0 * (1.0 - cover)) as u8;
+                let i = ((py * w + px) * 4) as usize;
+                out[i..i + 4].copy_from_slice(&[v, v, v + 6, 255]);
+            }
+        }
+        out
+    }
+}
+
+/// A grid of thin lines over a gradient, to see the bending without a real
+/// screen.
+pub fn test_pattern(width: u32, height: u32) -> Vec<u8> {
+    let mut out = vec![0u8; (width * height * 4) as usize];
+    for y in 0..height {
+        for x in 0..width {
+            let i = ((y * width + x) * 4) as usize;
+            let line = x % 40 < 3 || y % 40 < 3;
+            let r = (x * 255 / width) as u8;
+            let b = (y * 255 / height) as u8;
+            let px = if line { [250, 250, 250, 255] } else { [r, 90, b, 255] };
+            out[i..i + 4].copy_from_slice(&px);
+        }
+    }
+    out
+}
