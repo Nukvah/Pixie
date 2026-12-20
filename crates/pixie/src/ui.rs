@@ -216,6 +216,8 @@ pub enum Kind {
     File,
     Calc,
     Web,
+    /// A clip in the clipboard history.
+    Clip,
 }
 
 impl Kind {
@@ -238,7 +240,7 @@ impl Kind {
             Kind::Setting => 1,
             Kind::Folder => 2,
             Kind::File => 3,
-            Kind::Calc | Kind::Web | Kind::Command => 4,
+            Kind::Calc | Kind::Web | Kind::Command | Kind::Clip => 4,
         };
         (k[i].0, k[i].1)
     }
@@ -377,6 +379,9 @@ pub fn view(app: &App, id: window::Id) -> Element<'_, Message> {
     if app.settings == Some(id) {
         return crate::settings::view(app);
     }
+    if app.view == crate::View::Clips {
+        return crate::clips::view::view(app);
+    }
     let mut col = column![header(app)];
     if !app.rows.is_empty() || !app.status.is_empty() {
         col = col.push(line());
@@ -398,9 +403,13 @@ pub fn view(app: &App, id: window::Id) -> Element<'_, Message> {
         col = col.push(footer(app));
     }
 
-    let blurred = app.blurred;
+    panel(app.blurred, col.into())
+}
+
+/// The popup's panel: tinted over the system's blur, or opaque with an edge.
+pub(crate) fn panel(blurred: bool, content: Element<'_, Message>) -> Element<'_, Message> {
     let p = pal();
-    container(col)
+    container(content)
         .width(Fill)
         .height(Fill)
         .style(move |_| container::Style {
@@ -425,7 +434,7 @@ pub fn view(app: &App, id: window::Id) -> Element<'_, Message> {
         .into()
 }
 
-fn line<'a>() -> Element<'a, Message> {
+pub(crate) fn line<'a>() -> Element<'a, Message> {
     container(space())
         .width(Fill)
         .height(1)
@@ -491,7 +500,7 @@ fn svg_handle(stroke: &str, path: &str, width: f32) -> svg::Handle {
 }
 
 /// A quiet-icons stroke icon in the given colour.
-fn quiet<'a>(stroke: &str, name: &str, size: f32) -> Element<'a, Message> {
+pub(crate) fn quiet<'a>(stroke: &str, name: &str, size: f32) -> Element<'a, Message> {
     svg(quiet_handle(stroke, name))
         .width(size)
         .height(size)
@@ -534,7 +543,7 @@ fn file_handle(kind: icons::FileKind) -> svg::Handle {
 
 /// The picture at the start of a row: a stroke icon on a tile in the kind's colour, or a
 /// colour icon (file type, or the system's) on its own, in the same 32-pixel square.
-fn kind_icon<'a>(kind: Kind, art: &Art) -> Element<'a, Message> {
+pub(crate) fn kind_icon<'a>(kind: Kind, art: &Art) -> Element<'a, Message> {
     let (bg, stroke) = kind.look();
     let glyph = match art {
         Art::Ui(name) => quiet(stroke, name, 18.0),
@@ -576,7 +585,7 @@ fn highlighted(segments: &[Segment], size: f32, color: Color) -> Element<'_, Mes
         .into()
 }
 
-fn kbd(key: &str) -> Element<'_, Message> {
+pub(crate) fn kbd(key: &str) -> Element<'_, Message> {
     container(text(key).size(11).font(MONO).color(pal().kbd_text))
         .padding([0, 6])
         .height(20)
@@ -589,7 +598,7 @@ fn kbd(key: &str) -> Element<'_, Message> {
         .into()
 }
 
-fn hint<'a>(key: &'a str, label: &'a str) -> Element<'a, Message> {
+pub(crate) fn hint<'a>(key: &'a str, label: &'a str) -> Element<'a, Message> {
     row![kbd(key), text(label).size(12).color(pal().hint)]
         .spacing(6)
         .align_y(iced::Center)
@@ -640,7 +649,7 @@ fn result_row(i: usize, r: &Row, selected: bool) -> Element<'_, Message> {
         .into()
 }
 
-fn row_style(selected: bool, status: button::Status) -> button::Style {
+pub(crate) fn row_style(selected: bool, status: button::Status) -> button::Style {
     let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
     let p = pal();
     button::Style {
@@ -757,7 +766,7 @@ fn footer(app: &App) -> Element<'_, Message> {
 }
 
 /// The small cogwheel in the footer's right corner: opens Settings.
-fn settings_button<'a>() -> Element<'a, Message> {
+pub(crate) fn settings_button<'a>() -> Element<'a, Message> {
     let p = pal();
     button(
         container(quiet(p.kinds[4].1, "gear", 15.0))

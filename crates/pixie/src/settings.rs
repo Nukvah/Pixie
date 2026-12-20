@@ -1,15 +1,17 @@
-//! The Settings window: the hotkey, the theme and starting with Windows.
+//! The Settings window: the hotkey, the clipboard history, the theme,
+//! starting with Windows and updates.
 //! Changes are saved as soon as they are made; there is no Save button.
 
-use iced::widget::{button, checkbox, column, container, row, space, text};
+use iced::widget::{button, checkbox, column, container, row, scrollable, space, text};
 use iced::{border, window, Background, Border, Element, Fill, Length};
+use pixie_clips::PopupStyle;
 
 use crate::config::Theme;
 use crate::ui::{self, pal};
 use crate::{App, Message};
 
 const WIDTH: f32 = 500.0;
-const HEIGHT: f32 = 620.0;
+const HEIGHT: f32 = 720.0;
 
 pub fn window_settings() -> window::Settings {
     window::Settings {
@@ -31,58 +33,15 @@ pub enum Note {
 
 pub fn view(app: &App) -> Element<'_, Message> {
     let p = pal();
-    let hotkey_box = container(
-        text(if app.recording {
-            "Press the new keys…".to_string()
-        } else if app.hotkey_label.is_empty() {
-            "Not set".to_string()
-        } else {
-            app.hotkey_label.clone()
-        })
-        .size(15)
-        .font(if app.recording { ui::FONT } else { ui::MONO })
-        .color(if app.recording { p.accent } else { p.text }),
-    )
-    .padding([0, 14])
-    .height(36)
-    .center_y(36)
-    .width(Fill)
-    .style(move |_| container::Style {
-        background: Some(Background::Color(p.field_bg)),
-        border: Border {
-            color: if app.recording {
-                p.field_border_active
-            } else {
-                p.field_border
-            },
-            width: 1.0,
-            radius: 8.0.into(),
-        },
-        ..Default::default()
+    let (hotkey_row, note) = hotkey_rows(HotkeyField {
+        label: &app.hotkey_label,
+        recording: app.recording && !app.recording_clips,
+        note: &app.hotkey_note,
+        default: crate::config::Config::default().hotkey,
+        record: Message::RecordHotkey,
+        reset: Message::ResetHotkey,
+        idle: "Press it in any app to open Pixie.",
     });
-
-    let change = if app.recording {
-        push_button("Cancel", Message::CancelHotkey, false)
-    } else {
-        push_button("Change", Message::RecordHotkey, true)
-    };
-    let mut hotkey_row = row![hotkey_box, change].spacing(10).align_y(iced::Center);
-    if !app.recording && app.hotkey_label != crate::config::Config::default().hotkey {
-        hotkey_row = hotkey_row.push(push_button("Reset", Message::ResetHotkey, false));
-    }
-
-    let note: Element<'_, Message> = match &app.hotkey_note {
-        Some(Note::Info(s)) => text(s).size(12).color(p.dim).into(),
-        Some(Note::Error(s)) => text(s).size(12).color(p.danger).into(),
-        None if app.recording => text("Hold Ctrl, Alt or Win and press a key. Esc cancels.")
-            .size(12)
-            .color(p.dim)
-            .into(),
-        None => text("Press it in any app to open Pixie.")
-            .size(12)
-            .color(p.dim)
-            .into(),
-    };
 
     let start = check_box(
         app.autostart,
@@ -128,6 +87,11 @@ pub fn view(app: &App) -> Element<'_, Message> {
         space().height(4),
         line(),
         space().height(4),
+        section("Clipboard history"),
+        clips_section(app),
+        space().height(4),
+        line(),
+        space().height(4),
         section("Theme"),
         themes,
         theme_note,
@@ -142,7 +106,7 @@ pub fn view(app: &App) -> Element<'_, Message> {
         space().height(4),
         section("Updates"),
         updates,
-        space::vertical(),
+        space().height(8),
         text("Changes are saved right away.")
             .size(11)
             .color(p.faint),
@@ -150,15 +114,22 @@ pub fn view(app: &App) -> Element<'_, Message> {
     .spacing(10)
     .padding(24);
 
-    container(body)
-        .width(Fill)
-        .height(Fill)
-        .style(move |_| container::Style {
-            background: Some(Background::Color(p.window_bg)),
-            text_color: Some(p.text),
-            ..Default::default()
-        })
-        .into()
+    container(
+        scrollable(body).direction(scrollable::Direction::Vertical(
+            scrollable::Scrollbar::new()
+                .width(4)
+                .scroller_width(4)
+                .margin(2),
+        )),
+    )
+    .width(Fill)
+    .height(Fill)
+    .style(move |_| container::Style {
+        background: Some(Background::Color(p.window_bg)),
+        text_color: Some(p.text),
+        ..Default::default()
+    })
+    .into()
 }
 
 fn check_box(on: bool, label: &str, msg: fn(bool) -> Message) -> Element<'_, Message> {
@@ -261,6 +232,234 @@ fn updates_section(app: &App) -> Element<'_, Message> {
             .into(),
     };
     col.push(note).into()
+}
+
+/// One hotkey: the keys, Change (or Cancel while listening), Reset, and a
+/// line under it.
+struct HotkeyField<'a> {
+    label: &'a str,
+    recording: bool,
+    note: &'a Option<Note>,
+    default: String,
+    record: Message,
+    reset: Message,
+    idle: &'static str,
+}
+
+fn hotkey_rows(f: HotkeyField<'_>) -> (Element<'_, Message>, Element<'_, Message>) {
+    let p = pal();
+    let recording = f.recording;
+    let hotkey_box = container(
+        text(if recording {
+            "Press the new keys…".to_string()
+        } else if f.label.is_empty() {
+            "Not set".to_string()
+        } else {
+            f.label.to_string()
+        })
+        .size(15)
+        .font(if recording { ui::FONT } else { ui::MONO })
+        .color(if recording { p.accent } else { p.text }),
+    )
+    .padding([0, 14])
+    .height(36)
+    .center_y(36)
+    .width(Fill)
+    .style(move |_| container::Style {
+        background: Some(Background::Color(p.field_bg)),
+        border: Border {
+            color: if recording {
+                p.field_border_active
+            } else {
+                p.field_border
+            },
+            width: 1.0,
+            radius: 8.0.into(),
+        },
+        ..Default::default()
+    });
+    let change = if recording {
+        push_button("Cancel", Message::CancelHotkey, false)
+    } else {
+        push_button("Change", f.record, true)
+    };
+    let mut hotkey_row = row![hotkey_box, change].spacing(10).align_y(iced::Center);
+    if !recording && f.label != f.default {
+        hotkey_row = hotkey_row.push(push_button("Reset", f.reset, false));
+    }
+    let note: Element<'_, Message> = match f.note {
+        Some(Note::Info(s)) => text(s.as_str()).size(12).color(p.dim).into(),
+        Some(Note::Error(s)) => text(s.as_str()).size(12).color(p.danger).into(),
+        None if recording => text("Hold Ctrl, Alt or Win and press a key. Esc cancels.")
+            .size(12)
+            .color(p.dim)
+            .into(),
+        None => text(f.idle).size(12).color(p.dim).into(),
+    };
+    (hotkey_row.into(), note)
+}
+
+/// Clipboard history: on or off, its hotkey, where it opens, how much it
+/// keeps, what it records, and clearing it.
+fn clips_section(app: &App) -> Element<'_, Message> {
+    let p = pal();
+    let c = &app.clips.settings;
+    if !crate::clips::SUPPORTED {
+        return text("Pixie remembers what you copy on Windows. Not on this system yet.")
+            .size(12)
+            .color(p.dim)
+            .into();
+    }
+    let mut col = column![check_box(
+        c.on,
+        "Remember what I copy",
+        Message::ToggleClips
+    )]
+    .spacing(10);
+    if !c.on {
+        col = col.push(
+            text("Off: nothing is recorded, and its hotkey is free for other apps.")
+                .size(12)
+                .color(p.dim),
+        );
+        return col.into();
+    }
+    let label = if app.clips_hotkey_label.is_empty() && !app.recording_clips {
+        &c.hotkey
+    } else {
+        &app.clips_hotkey_label
+    };
+    let (hotkey_row, note) = hotkey_rows(HotkeyField {
+        label,
+        recording: app.recording && app.recording_clips,
+        note: &app.clips_hotkey_note,
+        default: crate::config::Clips::default().hotkey,
+        record: Message::RecordClipsHotkey,
+        reset: Message::ResetClipsHotkey,
+        idle: "Press it in any app to see what you copied; Enter pastes.",
+    });
+    let styles =
+        row(PopupStyle::ALL.map(|s| choice(s.label(), s == c.style, Message::PickClipsStyle(s))))
+            .spacing(6);
+    let keep = choices(
+        &[
+            (1, "1 day"),
+            (7, "7 days"),
+            (30, "30 days"),
+            (90, "90 days"),
+            (0, "Always"),
+        ],
+        c.keep_days,
+        |d| format!("{d} days"),
+        Message::PickClipsKeepDays,
+    );
+    let max = choices(
+        &[
+            (500, "500"),
+            (1000, "1,000"),
+            (5000, "5,000"),
+            (20000, "20,000"),
+            (0, "No limit"),
+        ],
+        c.max,
+        |n| n.to_string(),
+        Message::PickClipsMax,
+    );
+    let actions = row![
+        push_button("Clear history", Message::ClearClips, false),
+        push_button("Open folder", Message::OpenClipsFolder, false),
+    ]
+    .spacing(10);
+    let outcome: Element<'_, Message> = match (&app.clips_error, &app.clips_info) {
+        (Some(e), _) => text(e.as_str()).size(12).color(p.danger).into(),
+        (None, Some(i)) => text(i.as_str()).size(12).color(p.dim).into(),
+        (None, None) => text("Clear history forgets every clip but the pinned ones.")
+            .size(12)
+            .color(p.dim)
+            .into(),
+    };
+    col.push(hotkey_row)
+        .push(note)
+        .push(small("Opens"))
+        .push(styles)
+        .push(small("Keeps clips for"))
+        .push(keep)
+        .push(small("And at most"))
+        .push(max)
+        .push(check_box(
+            c.images,
+            "Also remember copied images",
+            Message::ToggleClipsImages,
+        ))
+        .push(check_box(
+            c.files,
+            "Also remember copied files and folders",
+            Message::ToggleClipsFiles,
+        ))
+        .push(actions)
+        .push(outcome)
+        .into()
+}
+
+fn small(label: &str) -> Element<'_, Message> {
+    text(label).size(12).color(pal().dim).into()
+}
+
+/// A row of preset values; a value set by hand in `config.txt` shows as
+/// one more, chosen, entry.
+fn choices<'a>(
+    presets: &[(u32, &'static str)],
+    current: u32,
+    custom: fn(u32) -> String,
+    msg: fn(u32) -> Message,
+) -> Element<'a, Message> {
+    let mut r = row![].spacing(6);
+    for &(v, label) in presets {
+        r = r.push(choice(label, v == current, msg(v)));
+    }
+    if !presets.iter().any(|(v, _)| *v == current) {
+        r = r.push(choice_owned(custom(current), true, msg(current)));
+    }
+    r.into()
+}
+
+fn choice<'a>(label: &'static str, chosen: bool, msg: Message) -> Element<'a, Message> {
+    choice_owned(label.to_string(), chosen, msg)
+}
+
+/// A small button that is ringed when chosen, like the theme buttons.
+fn choice_owned<'a>(label: String, chosen: bool, msg: Message) -> Element<'a, Message> {
+    let p = pal();
+    button(
+        text(label)
+            .size(12)
+            .font(if chosen { ui::BOLD } else { ui::FONT })
+            .color(if chosen { p.accent } else { p.text })
+            .center(),
+    )
+    .padding([0, 10])
+    .height(30)
+    .on_press(msg)
+    .style(move |_, status| {
+        let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
+        button::Style {
+            background: Some(Background::Color(if chosen {
+                p.selected
+            } else if hovered {
+                p.control_hover
+            } else {
+                p.control
+            })),
+            text_color: p.text,
+            border: Border {
+                color: p.selected_ring,
+                width: if chosen { 1.0 } else { 0.0 },
+                radius: 7.0.into(),
+            },
+            ..Default::default()
+        }
+    })
+    .into()
 }
 
 fn section(title: &str) -> Element<'_, Message> {

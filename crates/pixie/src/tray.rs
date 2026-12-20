@@ -1,5 +1,6 @@
 //! Pixie's icon in the notification area (Windows only for now): a click
-//! opens the search bar, and its menu has Open, Settings and Quit.
+//! opens the search bar, and its menu has Open, Clipboard history, Pause
+//! recording, Settings and Quit.
 //!
 //! The icon is drawn here rather than shipped as a file.
 
@@ -7,6 +8,10 @@
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Pick {
     Open,
+    /// The clipboard history.
+    Clips,
+    /// Pause recording copies, or go on.
+    Pause,
     Settings,
     Quit,
 }
@@ -60,7 +65,7 @@ pub fn picture(size: u32) -> Vec<u8> {
 #[cfg(windows)]
 mod imp {
     use super::{picture, Pick};
-    use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
+    use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem};
     use tray_icon::{
         Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent,
     };
@@ -68,6 +73,8 @@ mod imp {
     pub struct Tray {
         icon: TrayIcon,
         open: MenuItem,
+        clips: MenuItem,
+        pause: CheckMenuItem,
     }
 
     impl Tray {
@@ -75,6 +82,7 @@ mod imp {
         /// thread when something is picked.
         pub fn new(
             hotkey: &str,
+            clips_hotkey: &str,
             on_pick: impl Fn(Pick) + Send + Sync + Clone + 'static,
         ) -> Result<Tray, String> {
             use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSMICON};
@@ -83,9 +91,14 @@ mod imp {
             let icon = Icon::from_rgba(picture(size), size, size).map_err(|e| e.to_string())?;
 
             let open = MenuItem::with_id("open", open_label(hotkey), true, None);
+            let clips = MenuItem::with_id("clips", clips_label(clips_hotkey), true, None);
+            let pause = CheckMenuItem::with_id("pause", "Pause recording", true, false, None);
             let menu = Menu::new();
             menu.append_items(&[
                 &open,
+                &clips,
+                &pause,
+                &PredefinedMenuItem::separator(),
                 &MenuItem::with_id("settings", "Settings…", true, None),
                 &PredefinedMenuItem::separator(),
                 &MenuItem::with_id("quit", "Quit Pixie", true, None),
@@ -96,6 +109,8 @@ mod imp {
             MenuEvent::set_event_handler(Some(std::sync::Arc::new(move |e: MenuEvent| {
                 match e.id.0.as_str() {
                     "open" => pick(Pick::Open),
+                    "clips" => pick(Pick::Clips),
+                    "pause" => pick(Pick::Pause),
                     "settings" => pick(Pick::Settings),
                     "quit" => pick(Pick::Quit),
                     _ => {}
@@ -119,13 +134,38 @@ mod imp {
                 .with_menu_on_left_click(false)
                 .build()
                 .map_err(|e| e.to_string())?;
-            Ok(Tray { icon, open })
+            Ok(Tray {
+                icon,
+                open,
+                clips,
+                pause,
+            })
         }
 
         /// Shows a new hotkey in the tooltip and the menu.
         pub fn set_hotkey(&self, hotkey: &str) {
             let _ = self.icon.set_tooltip(Some(tooltip(hotkey)));
             self.open.set_text(open_label(hotkey));
+        }
+
+        /// Whether the clipboard history is on, and its hotkey.
+        pub fn set_clips(&self, on: bool, hotkey: &str) {
+            self.clips.set_enabled(on);
+            self.clips.set_text(clips_label(hotkey));
+            self.pause.set_enabled(on);
+        }
+
+        /// Ticks Pause recording.
+        pub fn set_paused(&self, paused: bool) {
+            self.pause.set_checked(paused);
+        }
+    }
+
+    fn clips_label(hotkey: &str) -> String {
+        if hotkey.is_empty() {
+            "Clipboard history".into()
+        } else {
+            format!("Clipboard history\t{hotkey}")
         }
     }
 
@@ -156,12 +196,17 @@ mod imp {
     impl Tray {
         pub fn new(
             _hotkey: &str,
+            _clips_hotkey: &str,
             _on_pick: impl Fn(Pick) + Send + Sync + Clone + 'static,
         ) -> Result<Tray, String> {
             Ok(Tray)
         }
 
         pub fn set_hotkey(&self, _hotkey: &str) {}
+
+        pub fn set_clips(&self, _on: bool, _hotkey: &str) {}
+
+        pub fn set_paused(&self, _paused: bool) {}
     }
 }
 
