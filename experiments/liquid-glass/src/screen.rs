@@ -9,7 +9,23 @@ mod imp {
     use windows_sys::Win32::UI::HiDpi::{
         GetDpiForSystem, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
     };
-    use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN};
+    use windows_sys::Win32::System::ProcessStatus::EmptyWorkingSet;
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetSystemMetrics, SetWindowDisplayAffinity, SM_CXSCREEN, SM_CYSCREEN, WDA_EXCLUDEFROMCAPTURE,
+    };
+
+    /// Leaves the window out of every screen capture (its own included), so
+    /// live copies show what is behind it. `raw` is the HWND.
+    pub fn exclude_from_capture(raw: u64) -> bool {
+        unsafe { SetWindowDisplayAffinity(raw as usize as _, WDA_EXCLUDEFROMCAPTURE) != 0 }
+    }
+
+    /// Hands this process's resident pages back to Windows. Task Manager's
+    /// number drops; pages touched again come back from the standby list.
+    pub fn trim_working_set() {
+        unsafe { EmptyWorkingSet(GetCurrentProcess()) };
+    }
 
     pub fn make_dpi_aware() {
         // winit asks for the same awareness later; whoever is first wins.
@@ -62,6 +78,12 @@ mod imp {
 #[cfg(not(windows))]
 mod imp {
     pub fn make_dpi_aware() {}
+
+    pub fn exclude_from_capture(_raw: u64) -> bool {
+        true
+    }
+
+    pub fn trim_working_set() {}
 
     pub fn scale() -> f32 {
         1.0

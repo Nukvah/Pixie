@@ -13,7 +13,8 @@ fn main() {
     let shape = glass::Shape { width: w, height: h, inset: 40.0 * scale, radius: 30.0 * scale, bezel: 28.0 * scale, scale };
     let backdrop = test_pattern(w, h);
     let t = std::time::Instant::now();
-    let out = glass::render(&shape, &backdrop);
+    let edge = if std::env::var("EDGE").as_deref() == Ok("squircle") { glass::Edge::Squircle } else { glass::Edge::Power8 };
+    let out = glass::Prepared::new(shape, edge).render(&backdrop);
     eprintln!("{}x{} in {:.1} ms", w, h, t.elapsed().as_secs_f64() * 1000.0);
     let mut f = std::fs::File::create(path).unwrap();
     write!(f, "P6 {} {} 255\n", w, h).unwrap();
