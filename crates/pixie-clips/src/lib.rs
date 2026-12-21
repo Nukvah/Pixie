@@ -10,6 +10,7 @@ pub mod images;
 pub mod legacy;
 pub mod placement;
 pub mod search;
+pub mod sets;
 pub mod store;
 
 pub use clip::{Captured, Clip, ClipContent, Kind};

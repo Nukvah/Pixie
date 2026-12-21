@@ -377,6 +377,7 @@ fn clips_section(app: &App) -> Element<'_, Message> {
         Message::PickClipsMax,
     );
     let actions = row![
+        push_button("Clip sets…", Message::OpenClipSets, false),
         push_button("Clear history", Message::ClearClips, false),
         push_button("Open folder", Message::OpenClipsFolder, false),
     ]

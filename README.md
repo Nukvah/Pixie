@@ -40,19 +40,43 @@ skipped.
 
 | Key | Does |
 | --- | --- |
-| Enter, click | Paste into the app you were in; the clip moves to the top |
+| Enter, double-click | Paste into the app you were in; the clip moves to the top |
 | Shift+Enter | Paste as plain text (files as their paths) |
+| Ctrl+click, Shift+click, Shift+Up / Down | Select several clips; Enter pastes them together (text one per line, files as files), and Ctrl+P and Ctrl+Delete act on all of them |
+| Ctrl+A | Select every listed clip |
+| Right-click, Menu key | Paste, Paste as plain text, Pin or Unpin, Show in File Explorer, Forget |
+| Ctrl+S | Save the clips as a named set |
 | Tab, Shift+Tab | Show only text, links, images, files, colours, code or pinned clips |
 | Ctrl+P | Pin or unpin; pinned clips stay on top and are never removed |
 | Ctrl+Delete | Forget the clip |
 | Ctrl+O | Show a file or image clip in File Explorer |
 | Up / Down, Page Up / Page Down | Move the selection |
-| Esc | Clear the search, then the filter, then hide |
+| Esc | Clear the selection, then the search, then the filter, then hide |
 
 The history is kept in `%APPDATA%\pixie\clips` (`clips.db`, with images as
 PNG files beside it). Unpinned clips are forgotten after 30 days or beyond
-5,000 clips; Settings changes both. The tray menu has **Clipboard history**
-and **Pause recording**.
+5,000 clips; Settings changes both. The tray menu has **Clipboard history**,
+**Clip sets…** and **Pause recording**.
+
+### Clip sets
+
+A clip set is a named copy of all your clips, pinned ones and images
+included, for example one set of snippets per project. The list button in
+the popup's header (or Ctrl+S, the tray's **Clip sets…**, or Settings) opens
+the sets page:
+
+- **Save** stores the current clips under a name; saving under a name that
+  exists replaces that set.
+- **Load** replaces the current clips with the set's. A set whose clips are
+  exactly the current ones says "same as now".
+- Before every load, the clips as they were are kept under **Previous
+  clips** (the newest 5), and **Back to previous clips** undoes the last
+  switch.
+- **Update** replaces a set with the current clips, and **Delete** removes
+  it; both ask first.
+
+Each set is one `.wisp` file in `%APPDATA%\pixie\clips\Clip sets`; copy it
+to another computer's folder to move it.
 
 The clipboard history began as Wisp, a separate app. The first time Pixie
 starts on a computer with Wisp's history, it copies the clips, images, clip
@@ -91,8 +115,8 @@ Pixie opens once at start, then hides until you press the hotkey.
 ## Tray icon and settings
 
 On Windows Pixie puts an icon in the notification area. Click it to open the
-search bar; right-click it for **Open Pixie**, **Clipboard history**, **Pause
-recording**, **Settings…** and **Quit Pixie**.
+search bar; right-click it for **Open Pixie**, **Clipboard history**, **Clip sets…**,
+**Pause recording**, **Settings…** and **Quit Pixie**.
 Typing `pixie settings` or `> quit` in the search bar does the same.
 
 Settings has these, all saved as soon as you change them:
