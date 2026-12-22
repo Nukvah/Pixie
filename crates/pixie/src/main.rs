@@ -8,7 +8,6 @@ mod autostart;
 mod clips;
 mod config;
 mod files;
-mod glass;
 mod hotkey;
 mod icons;
 mod instance;
@@ -116,11 +115,6 @@ pub enum Message {
     Outside(Outside),
     /// The window was created: whether the system blurs its backdrop.
     Ready(bool),
-    /// The screen behind the search bar was copied as it opened.
-    GlassBackdrop(Option<glass::Backdrop>),
-    /// The glass was drawn for a window this many physical pixels tall, in
-    /// this style.
-    GlassDrawn(u32, config::GlassStyle, iced::widget::image::Handle),
     /// Search again: a renamed file has reached the indexer by now.
     Refresh,
     /// Settings: look for a new version now.
@@ -130,8 +124,6 @@ pub enum Message {
     InstallUpdate,
     /// Settings: look for updates daily, on or off.
     ToggleUpdates(bool),
-    ToggleGlass(bool),
-    PickGlassStyle(config::GlassStyle),
     /// The clips popup's search text changed.
     ClipsEdited(String),
     /// A clip was clicked: select it (Ctrl and Shift add to the selection).
@@ -256,14 +248,6 @@ pub struct App {
     pub action_selected: usize,
     /// The backdrop is blurred by the system, so the panel is drawn lighter.
     pub blurred: bool,
-    /// The `glass` setting: draw liquid glass behind the search bar.
-    pub glass_on: bool,
-    /// The `glass_style` setting: how it looks.
-    pub glass_style: config::GlassStyle,
-    /// While the search bar is open with glass: the screen behind it.
-    backdrop: Option<glass::Backdrop>,
-    /// The glass drawn from it for the window's current height.
-    pub glass: Option<glass::Rendered>,
     /// How far the result list is scrolled, in logical pixels.
     scroll: f32,
     /// Last height the window was given.
@@ -518,10 +502,6 @@ fn boot(
         actions: Vec::new(),
         action_selected: 0,
         blurred: false,
-        glass_on: cfg.glass,
-        glass_style: cfg.glass_style,
-        backdrop: None,
-        glass: None,
         scroll: 0.0,
         height: 0.0,
         settings: None,
@@ -813,28 +793,6 @@ fn update(app: &mut App, msg: Message) -> Task<Message> {
             app.blurred = blurred;
             Task::none()
         }
-        Message::GlassBackdrop(backdrop) => {
-            if !app.visible || app.view != View::Launcher {
-                return Task::none();
-            }
-            app.backdrop = backdrop;
-            draw_glass(app)
-        }
-        Message::GlassDrawn(height, style, image) => {
-            // Only if it still fits: the window may have grown or hidden, or
-            // the style changed, while it was being drawn.
-            if let Some(b) = &app.backdrop {
-                if app.visible && height == glass_height(app.height, b) && style == app.glass_style
-                {
-                    app.glass = Some(glass::Rendered {
-                        height,
-                        logical_height: height as f32 / b.scale,
-                        image,
-                    });
-                }
-            }
-            Task::none()
-        }
         Message::Refresh => {
             if !app.visible || app.renaming.is_some() {
                 return Task::none();
@@ -893,25 +851,6 @@ fn update(app: &mut App, msg: Message) -> Task<Message> {
             Task::none()
         }
         Message::InstallUpdate => install_update(app),
-        Message::PickGlassStyle(style) => {
-            app.glass_style = style;
-            app.theme_error = config::save_glass_style(style)
-                .err()
-                .map(|e| format!("Works now, but couldn't be saved: {e}"));
-            // Drawn again in the new style if the search bar is open.
-            app.glass = None;
-            draw_glass(app)
-        }
-        Message::ToggleGlass(on) => {
-            app.glass_on = on;
-            app.theme_error = config::save_glass(on)
-                .err()
-                .map(|e| format!("Works now, but couldn't be saved: {e}"));
-            if !on {
-                drop_glass(app);
-            }
-            Task::none()
-        }
         Message::ToggleUpdates(on) => {
             app.updates_on = on;
             app.update_error = config::save_updates(on)
@@ -1275,57 +1214,7 @@ fn resize(app: &mut App) -> Task<Message> {
         return Task::none();
     }
     app.height = height;
-    Task::batch([
-        window::resize(app.window, Size::new(ui::WIDTH, height)),
-        draw_glass(app),
-    ])
-}
-
-/// The window's height in the backdrop's physical pixels.
-fn glass_height(logical: f32, backdrop: &glass::Backdrop) -> u32 {
-    (logical * backdrop.scale).round().max(1.0) as u32
-}
-
-/// Draws the glass for the window's height, off the window's thread.
-fn draw_glass(app: &App) -> Task<Message> {
-    let Some(backdrop) = app.backdrop.clone() else {
-        return Task::none();
-    };
-    let height = glass_height(app.height, &backdrop);
-    if app.glass.as_ref().is_some_and(|g| g.height == height) {
-        return Task::none();
-    }
-    let light = ui::is_light();
-    let style = app.glass_style;
-    Task::perform(
-        async move {
-            let pixels = glass::render(&backdrop, height, light, style);
-            let image = iced::widget::image::Handle::from_rgba(backdrop.width, height, pixels);
-            (height, image)
-        },
-        move |(height, image)| Message::GlassDrawn(height, style, image),
-    )
-}
-
-/// Copies the screen behind the search bar before it shows, for the glass.
-#[cfg(windows)]
-fn capture_backdrop(app: &App) -> Task<Message> {
-    if !app.glass_on {
-        return Task::none();
-    }
-    window::run(app.window, glass::place_and_capture).map(Message::GlassBackdrop)
-}
-
-#[cfg(not(windows))]
-fn capture_backdrop(_: &App) -> Task<Message> {
-    Task::none()
-}
-
-/// Lets go of the screen copy and the glass (the window hid, or shows
-/// something else).
-pub(crate) fn drop_glass(app: &mut App) {
-    app.backdrop = None;
-    app.glass = None;
+    window::resize(app.window, Size::new(ui::WIDTH, height))
 }
 
 fn show(app: &mut App) -> Task<Message> {
@@ -1357,11 +1246,7 @@ fn show(app: &mut App) -> Task<Message> {
     refresh(app);
     let retint = theme::refresh(app);
     let id = app.window;
-    drop_glass(app);
     Task::batch([retint, resize(app), scroll_to(0.0)])
-        // Placed and copied while still hidden, so the copy is what lies
-        // behind it and not the window itself.
-        .chain(capture_backdrop(app))
         .chain(window::set_mode(id, window::Mode::Windowed))
         .chain(place(app))
         .chain(window::gain_focus(id))
@@ -1377,7 +1262,6 @@ fn hide(app: &mut App) -> Task<Message> {
     app.updated_to = None;
     app.visible = false;
     app.hidden_at = Some(Instant::now());
-    drop_glass(app);
     window::set_mode(app.window, window::Mode::Hidden)
 }
 
