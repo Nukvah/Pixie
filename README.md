@@ -1,11 +1,20 @@
 # Pixie
 
-A keyboard-first launcher. Press **Alt+Space** in any app, type a few letters,
-press **Enter**.
+A keyboard-first launcher and clipboard history for Windows.
 
-Pixie searches apps, settings, system commands and your files together, and
-forgives skipped letters: `dwnld rpt` finds `Downloads/report-2026-q3.pdf`.
-Things you open often move to the top.
+- **Alt+Space** finds things: type a few letters in any app and press
+  **Enter** to open an app, a setting or any file on your drives.
+- **Alt+V** brings back what you copied: search it, and press **Enter** to
+  paste it.
+
+[Download Pixie](https://github.com/Nukvah/Pixie/releases/latest), or see
+[what's new in 1.1](docs/releases/1.1.0.md). The launcher also builds and
+runs on Linux, without the clipboard history.
+
+Pixie searches apps, settings, system commands and your files together. It
+forgives skipped letters (`dwnld rpt` finds `Downloads/report-2026-q3.pdf`)
+and, in words of four letters or more, one wrong letter (`raport` finds
+`report.pdf`). Things you open often move to the top.
 
 ## Keys
 
@@ -14,11 +23,16 @@ Things you open often move to the top.
 | Enter | Open the selected result |
 | Ctrl+Enter | Paste it into the app you were in: a file, folder or app as the file itself (as if copied in File Explorer), a calculation's result as text |
 | Alt+Enter | Show it in its folder |
+| Shift+Enter | Run an app or file as administrator |
+| F2 | Rename a file or folder |
 | Ctrl+C | Copy its full path |
 | Ctrl+1 … Ctrl+9 | Open the nth result |
-| Tab | More actions: paste, open with, copy path, move to Recycle Bin |
+| Tab | All actions for the result, also open with and move to Recycle Bin |
 | Up / Down | Move the selection |
 | Esc | Clear the query, then hide |
+
+On Linux, Ctrl+Enter shows the result in its folder, as Alt+Enter does, and
+there is no paste or run as administrator.
 
 ## Prefixes
 
@@ -45,7 +59,7 @@ skipped.
 | Shift+Enter | Paste as plain text (files as their paths) |
 | Ctrl+click, Shift+click, Shift+Up / Down | Select several clips; Enter pastes them together (text one per line, files as files), and Ctrl+P and Ctrl+Delete act on all of them |
 | Ctrl+A | Select every listed clip |
-| Right-click, Menu key | Paste, Paste as plain text, Compare (two texts or text files), Pin or Unpin, Show in File Explorer, Forget |
+| Right-click, Menu key, Shift+F10 | Paste, Paste as plain text, Compare (two texts or text files), Pin or Unpin, Show in File Explorer, Forget |
 | Ctrl+S | Save the clips as a named set |
 | Tab, Shift+Tab | Show only text, links, images, files, colours, code or pinned clips |
 | Ctrl+P | Pin or unpin; pinned clips stay on top and are never removed |
@@ -102,8 +116,11 @@ administrator rights once, because it also installs the indexer service that
 makes whole-drive file search fast. Pixie goes in `C:\Program Files\Pixie`;
 uninstall it from Settings › Apps › Installed apps.
 
+The installer isn't signed, so Windows may show "Windows protected your PC":
+choose **More info**, then **Run anyway**.
+
 Pixie looks for a new version once a day and downloads it in the background
-(about 3 MB). When one is ready, the search bar says so: type `update` and
+(about 4 MB). When one is ready, the search bar says so: type `update` and
 press Enter, or use **Restart to update** in Settings. Windows asks for
 administrator rights again, and Pixie comes back on the new version.
 Settings › Updates can turn this off. Details: [packaging/README.md](packaging/README.md).
@@ -142,8 +159,9 @@ Settings has these, all saved as soon as you change them:
   its hotkey too), its hotkey (Alt+V unless changed), where it opens (the
   centre of the screen like the search bar, at the text cursor, or as a
   drawer by the tray), how long and how many clips it keeps, whether it
-  also keeps images and files, **Clear history** (pinned clips stay) and
-  **Open folder**.
+  also keeps images and files, **Clip sets…**, **Clear history** (pinned
+  clips stay) and **Open folder**.
+- **Theme.** Dark (the default), Light, or Follow system.
 - **Start Pixie when I sign in.** Adds Pixie to your start-up apps (on
   Windows, the `Pixie` value under `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`;
   on Linux, `~/.config/autostart/pixie.desktop`). It starts hidden, with
@@ -156,8 +174,8 @@ Settings has these, all saved as soon as you change them:
 `pixie --quit` closes a running Pixie and waits until it has (the installer
 uses it).
 
-The hotkey is stored in `config.txt` in Pixie's config folder
-(`%APPDATA%\pixie` on Windows), which you can also edit by hand.
+Settings are stored in [`config.txt`](#configtxt), which you can also edit by
+hand.
 
 ## Whole-drive file search (Windows)
 
@@ -223,9 +241,9 @@ not enough to lift a poorly matching name above a good one. Files in
 caches and temp or build folders get nothing, since apps change those all
 day.
 
-## Settings
+## config.txt
 
-`config.txt` in `%APPDATA%\pixie` (Windows) or `~/.config/pixie` (Linux):
+Pixie's settings file, in `%APPDATA%\pixie` (Windows) or `~/.config/pixie` (Linux):
 
 ```text
 hotkey = Alt+Space
@@ -233,6 +251,8 @@ hotkey = Alt+Space
 scan_limit = 400000
 # Put files you changed lately first (on or off)
 recent_files = on
+# Colours: dark, light, or system (as Windows' app mode is)
+theme = dark
 # Installed copy: look for new versions daily and download them (on or off)
 updates = on
 # Clipboard history (Windows): remember copies (on or off), and its hotkey
@@ -248,8 +268,8 @@ clips_images = on
 clips_files = on
 ```
 
-The hotkey takes names like `Ctrl+Space` or `Ctrl+Shift+K`. If another app
-already owns it, Pixie says so when it starts.
+The hotkeys take names like `Ctrl+Space` or `Ctrl+Shift+K`. If another app
+already owns one, Pixie says so when it starts.
 
 ## How it is built
 
