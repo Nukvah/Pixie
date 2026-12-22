@@ -12,10 +12,11 @@ Things you open often move to the top.
 | Key | Does |
 | --- | --- |
 | Enter | Open the selected result |
-| Ctrl+Enter | Show it in its folder |
+| Ctrl+Enter | Paste it into the app you were in: a file, folder or app as the file itself (as if copied in File Explorer), a calculation's result as text |
+| Alt+Enter | Show it in its folder |
 | Ctrl+C | Copy its full path |
 | Ctrl+1 … Ctrl+9 | Open the nth result |
-| Tab | More actions: open with, copy path, move to Recycle Bin |
+| Tab | More actions: paste, open with, copy path, move to Recycle Bin |
 | Up / Down | Move the selection |
 | Esc | Clear the query, then hide |
 
@@ -23,7 +24,7 @@ Things you open often move to the top.
 
 | Type | To |
 | --- | --- |
-| `= 128 * 1.2 + 15%` | Calculate; Enter copies the result |
+| `= 128 * 1.2 + 15%` | Calculate; Enter copies the result, Ctrl+Enter pastes it |
 | `> sleep` | Search system commands only (lock, sleep, restart, shut down, sign out) |
 | `ext:pdf report` | Only files with that extension |
 

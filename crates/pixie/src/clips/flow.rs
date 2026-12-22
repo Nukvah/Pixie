@@ -4,7 +4,7 @@
 use iced::keyboard::{key::Named, Key, Modifiers};
 use iced::widget::operation;
 use iced::{window, Task};
-use pixie_clips::{Filter, PopupStyle};
+use pixie_clips::{ClipContent, Filter, PopupStyle};
 
 use super::{view, Act, Page};
 use crate::{config, settings, App, Message, View};
@@ -328,26 +328,43 @@ fn paste(app: &mut App, plain: bool) -> Task<Message> {
             return Task::none();
         }
     };
-    #[cfg(windows)]
-    {
-        if let Err(e) = super::win::paste::write(&content, plain) {
-            app.clips.status = format!("Couldn't put the clip on the clipboard: {e}.");
-            return Task::none();
+    match paste_as(app.clips.previous, &content, plain) {
+        Ok(()) => crate::hide(app),
+        Err(e) => {
+            app.clips.status = e;
+            Task::none()
         }
-        let previous = app.clips.previous;
-        crate::hide(app).chain(
-            window::run(app.window, move |_| {
-                super::win::restore_focus(previous);
-                super::win::paste_soon();
-            })
-            .discard(),
-        )
     }
-    #[cfg(not(windows))]
-    {
-        let _ = (content, plain);
-        crate::hide(app)
+}
+
+/// Puts `content` on the clipboard and presses Ctrl+V in `target`, the
+/// window that was in front before Pixie opened. The caller hides Pixie
+/// after; on an error it stays open to say what went wrong.
+pub fn paste_into(target: isize, content: &ClipContent) -> Result<(), String> {
+    paste_as(target, content, false)
+}
+
+#[cfg(windows)]
+fn paste_as(target: isize, content: &ClipContent, plain: bool) -> Result<(), String> {
+    super::win::paste::write(content, plain)
+        .map_err(|e| format!("Couldn't put it on the clipboard: {e}."))?;
+    if super::win::blocks_paste(target) {
+        return Err(
+            "That app runs as administrator, so Windows won't let Pixie paste \
+            into it. It is on the clipboard: press Esc, then Ctrl+V."
+                .into(),
+        );
     }
+    // Handed over while Pixie is still in front, which Windows allows; once
+    // the popup is hidden Windows may have put another window there.
+    super::win::restore_focus(target);
+    super::win::paste_soon(target);
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn paste_as(_target: isize, _content: &ClipContent, _plain: bool) -> Result<(), String> {
+    Ok(())
 }
 
 /// Ctrl+O: show a file or image clip in File Explorer.

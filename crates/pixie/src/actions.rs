@@ -13,6 +13,13 @@ pub const REVEAL_LABEL: &str = "Reveal in Explorer";
 #[cfg(not(windows))]
 pub const REVEAL_LABEL: &str = "Show in folder";
 
+/// Ctrl+Enter pastes on Windows, so showing a result in its folder moves to
+/// Alt+Enter there.
+#[cfg(windows)]
+pub const REVEAL_KEY: &str = "Alt Enter";
+#[cfg(not(windows))]
+pub const REVEAL_KEY: &str = "Ctrl Enter";
+
 /// Set by the "Quit Pixie" command; the window checks it after running a
 /// result and leaves the event loop.
 static QUIT: AtomicBool = AtomicBool::new(false);
@@ -47,6 +54,8 @@ pub fn update_command(version: &str) -> String {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Act {
     Open,
+    /// Paste the file into the app that was in front; the window does it.
+    Paste,
     RunAsAdmin,
     OpenWith,
     Reveal,
@@ -59,6 +68,7 @@ impl Act {
     pub fn label(self) -> &'static str {
         match self {
             Act::Open => "Open",
+            Act::Paste => "Paste into the app",
             Act::RunAsAdmin => "Run as administrator",
             Act::OpenWith => "Open with…",
             Act::Reveal => REVEAL_LABEL,
@@ -72,7 +82,8 @@ impl Act {
         match self {
             Act::Open => "Enter",
             Act::RunAsAdmin => "Shift Enter",
-            Act::Reveal => "Ctrl Enter",
+            Act::Paste => "Ctrl Enter",
+            Act::Reveal => REVEAL_KEY,
             Act::Rename => "F2",
             Act::CopyPath => "Ctrl C",
             Act::OpenWith | Act::Trash => "",
@@ -85,22 +96,23 @@ pub fn actions_for(item: &Item) -> Vec<Act> {
         ItemKind::File => {
             let mut v = vec![Act::Open];
             if cfg!(windows) {
-                v.extend([Act::RunAsAdmin, Act::OpenWith]);
+                v.extend([Act::Paste, Act::RunAsAdmin, Act::OpenWith]);
             }
             v.extend([Act::Reveal, Act::Rename, Act::CopyPath, Act::Trash]);
             v
         }
-        ItemKind::Folder => vec![
-            Act::Open,
-            Act::Reveal,
-            Act::Rename,
-            Act::CopyPath,
-            Act::Trash,
-        ],
+        ItemKind::Folder => {
+            let mut v = vec![Act::Open];
+            if cfg!(windows) {
+                v.push(Act::Paste);
+            }
+            v.extend([Act::Reveal, Act::Rename, Act::CopyPath, Act::Trash]);
+            v
+        }
         ItemKind::App => {
             let mut v = vec![Act::Open];
             if cfg!(windows) {
-                v.push(Act::RunAsAdmin);
+                v.extend([Act::RunAsAdmin, Act::Paste]);
             }
             v.extend([Act::Reveal, Act::CopyPath]);
             v
@@ -117,8 +129,9 @@ pub fn run(act: Act, item: &Item) -> Result<(), String> {
         Act::Reveal => opener::reveal(&item.target).map_err(|e| e.to_string()),
         Act::CopyPath => copy_text(&item.target.to_string_lossy()),
         Act::Trash => trash::delete(&item.target).map_err(|e| e.to_string()),
-        // The window asks for the new name first; see `rename`.
-        Act::Rename => Ok(()),
+        // The window asks for the new name first; see `rename`. Pasting
+        // needs the window too.
+        Act::Rename | Act::Paste => Ok(()),
     }
 }
 
