@@ -763,7 +763,18 @@ fn footer(app: &App) -> Element<'_, Message> {
         hints = hints.push(hint("Enter", open_verb));
         if has_path {
             hints = hints
-                .push(hint("Ctrl Enter", crate::actions::REVEAL_LABEL))
+                .push(hint(
+                    if cfg!(windows) {
+                        "Ctrl Enter"
+                    } else {
+                        crate::actions::REVEAL_KEY
+                    },
+                    if cfg!(windows) {
+                        "Paste"
+                    } else {
+                        crate::actions::REVEAL_LABEL
+                    },
+                ))
                 .push(hint("Ctrl C", "Copy path"))
                 .push(space::horizontal())
                 .push(hint("Tab", "Actions"));

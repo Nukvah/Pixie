@@ -57,11 +57,15 @@ enum Shown {
     Nothing,
 }
 
-/// How a row is activated: Enter, Shift+Enter, Ctrl+Enter or Ctrl+C.
+/// How a row is activated: Enter, Shift+Enter, Ctrl+Enter, Alt+Enter or
+/// Ctrl+C.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
     Open,
     Admin,
+    /// Ctrl+Enter: paste the file (or the calculator's result) into the app
+    /// that was in front before Pixie opened.
+    Paste,
     Reveal,
     Copy,
 }
@@ -205,6 +209,8 @@ pub struct App {
     index: Index,
     shown: Shown,
     hidden_at: Option<Instant>,
+    /// The window in front when the launcher opened, where Ctrl+Enter pastes.
+    previous: isize,
     visible: bool,
     /// Set once the window got focus after being shown. Some window managers
     /// send a "focus lost" before granting focus, which must not hide it.
@@ -472,6 +478,7 @@ fn boot(
         index,
         shown: Shown::Nothing,
         hidden_at: None,
+        previous: 0,
         visible: false,
         had_focus: false,
         scanning: !indexer,
@@ -929,7 +936,9 @@ fn on_key(app: &mut App, key: Key, mods: Modifiers) -> Task<Message> {
             if app.show_actions {
                 run_action(app, app.selected, app.action_selected)
             } else if !app.rows.is_empty() {
-                let mode = if mods.control() {
+                let mode = if mods.control() && cfg!(windows) {
+                    Mode::Paste
+                } else if mods.control() || mods.alt() {
                     Mode::Reveal
                 } else if mods.shift() {
                     Mode::Admin
@@ -1289,6 +1298,15 @@ fn show(app: &mut App) -> Task<Message> {
         app.height = 0.0;
     }
     drop_rename(app);
+    // Where Ctrl+Enter pastes: the window in front now, unless that is one
+    // of Pixie's own.
+    #[cfg(windows)]
+    {
+        let fg = clips::win::foreground_window();
+        if !clips::win::is_own_window(fg) {
+            app.previous = fg;
+        }
+    }
     app.notice = None;
     let stale = app.hidden_at.is_none_or(|t| t.elapsed() > KEEP_QUERY);
     if stale {
@@ -1598,6 +1616,9 @@ fn run_action(app: &mut App, row: usize, act: usize) -> Task<Message> {
     if act == actions::Act::Rename {
         return start_rename(app, row);
     }
+    if act == actions::Act::Paste {
+        return paste_result(app, row);
+    }
     match actions::run(act, &item) {
         Ok(()) => {
             if matches!(
@@ -1634,6 +1655,9 @@ fn run_action(app: &mut App, row: usize, act: usize) -> Task<Message> {
 }
 
 fn activate(app: &mut App, row: usize, mode: Mode) -> Task<Message> {
+    if mode == Mode::Paste {
+        return paste_result(app, row);
+    }
     let result = match &app.shown {
         Shown::Calc(v) => actions::copy_text(v).map(|_| None),
         Shown::Web(t) => actions::web_search(t).map(|_| None),
@@ -1676,6 +1700,37 @@ fn activate(app: &mut App, row: usize, mode: Mode) -> Task<Message> {
             resize(app)
         }
     }
+}
+
+/// Ctrl+Enter: a file, folder or app goes on the clipboard as a file (as if
+/// copied in File Explorer), the calculator's result as text, and Pixie
+/// hides and pastes it into the app that was in front before it opened.
+fn paste_result(app: &mut App, row: usize) -> Task<Message> {
+    use pixie_clips::ClipContent;
+    let (content, item) = match &app.shown {
+        Shown::Calc(v) => (ClipContent::Text(v.clone()), None),
+        Shown::Hits(hits) => match hits.get(row) {
+            Some(h) if has_path(h.item.kind) => (
+                ClipContent::Files(vec![h.item.target.clone()]),
+                Some(h.item.clone()),
+            ),
+            Some(_) => {
+                app.status = "Only files, folders, apps and results can be pasted".into();
+                return resize(app);
+            }
+            None => return Task::none(),
+        },
+        Shown::Web(_) | Shown::Nothing => return Task::none(),
+    };
+    if let Err(e) = clips::flow::paste_into(app.previous, &content) {
+        app.status = e;
+        return resize(app);
+    }
+    app.show_actions = false;
+    if let Some(item) = item {
+        remember(app, &item);
+    }
+    hide(app)
 }
 
 /// F2 or "Rename" in the action panel: the query field takes the result's
