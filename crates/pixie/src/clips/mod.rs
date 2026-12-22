@@ -8,8 +8,10 @@
 //! app that was in front. Outside Windows nothing is recorded yet, and the
 //! popup says so.
 
+pub mod compare;
 pub mod flow;
 pub mod import;
+mod textfile;
 pub mod view;
 #[cfg(windows)]
 pub mod win;
@@ -21,7 +23,7 @@ use std::sync::Arc;
 
 use iced::widget::image;
 use iced::Color;
-use pixie_clips::clip::{combine, now_secs, relative_time};
+use pixie_clips::clip::{classify, combine, now_secs, relative_time};
 use pixie_clips::sets::{SetRow, Sets};
 use pixie_clips::{images, Clip, ClipContent, Filter, Kind, Store};
 
@@ -60,6 +62,8 @@ pub struct ClipRow {
     pub title: String,
     /// "Pinned · Notepad · 5 min".
     pub meta: String,
+    /// When it was copied or last used, in Unix seconds.
+    pub created_at: i64,
     pub pinned: bool,
     pub art: Art,
     /// A small picture of an image clip.
@@ -84,9 +88,17 @@ pub enum Page {
 pub enum Act {
     Paste,
     PastePlain,
+    /// Two texts or text files: a window with what differs.
+    Compare,
     Pin,
     Reveal,
     Forget,
+}
+
+/// One of the two texts to compare.
+enum Source<'a> {
+    Clip(&'a ClipRow),
+    File(PathBuf),
 }
 
 /// A Delete or Update click on the sets page, waiting to be confirmed.
@@ -383,6 +395,92 @@ impl Clips {
         Ok(Some(content))
     }
 
+    /// The two texts Compare would show: two selected clips, the older one
+    /// first, each a text (links, code and colours too) or one text file;
+    /// or two text files that were copied together.
+    fn comparable(&self) -> Option<[Source<'_>; 2]> {
+        let row = |id| self.rows.iter().find(|r| r.id == id);
+        let sources = match *self.targets().as_slice() {
+            [id] => {
+                let r = row(id).filter(|r| r.kind == Kind::Files)?;
+                let [a, b] = <[PathBuf; 2]>::try_from(self.files(r)?).ok()?;
+                [Source::File(a), Source::File(b)]
+            }
+            [a, b] => {
+                let (mut a, mut b) = (row(a)?, row(b)?);
+                if (a.created_at, a.id) > (b.created_at, b.id) {
+                    std::mem::swap(&mut a, &mut b);
+                }
+                [self.source(a)?, self.source(b)?]
+            }
+            _ => return None,
+        };
+        sources
+            .iter()
+            .all(|s| match s {
+                Source::File(path) => textfile::maybe_text(path),
+                Source::Clip(_) => true,
+            })
+            .then_some(sources)
+    }
+
+    /// A clip as one of two to compare.
+    fn source<'a>(&self, r: &'a ClipRow) -> Option<Source<'a>> {
+        match r.kind {
+            Kind::Image => None,
+            Kind::Files => {
+                let [path] = <[PathBuf; 1]>::try_from(self.files(r)?).ok()?;
+                Some(Source::File(path))
+            }
+            _ => Some(Source::Clip(r)),
+        }
+    }
+
+    /// The paths of a files clip.
+    fn files(&self, r: &ClipRow) -> Option<Vec<PathBuf>> {
+        match self.store.as_ref()?.content(r.id) {
+            Ok(Some(ClipContent::Files(paths))) => Some(paths),
+            _ => None,
+        }
+    }
+
+    /// The two texts to compare in full, files read from disk; an error is
+    /// a sentence for the popup.
+    pub fn take_for_compare(&self) -> Result<Option<[compare::Side; 2]>, String> {
+        let (Some(sources), Some(store)) = (self.comparable(), self.store.as_ref()) else {
+            return Ok(None);
+        };
+        let clips = sources.iter().all(|s| matches!(s, Source::Clip(_)));
+        let side = |source: &Source, age: &str| match source {
+            Source::File(path) => {
+                let text = textfile::read(path)?;
+                Ok(Some(compare::Side {
+                    name: textfile::name(path),
+                    meta: path
+                        .parent()
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_default(),
+                    code: classify(&text) == Kind::Code,
+                    text,
+                }))
+            }
+            Source::Clip(row) => match store.content(row.id) {
+                Ok(Some(ClipContent::Text(text))) => Ok(Some(compare::Side {
+                    name: if clips { age } else { "Copied text" }.to_string(),
+                    meta: row.meta.clone(),
+                    code: row.kind == Kind::Code,
+                    text,
+                })),
+                Ok(_) => Ok(None),
+                Err(e) => Err(format!("Couldn't read the clip: {e}")),
+            },
+        };
+        let [a, b] = &sources;
+        Ok(side(a, "Older")?
+            .zip(side(b, "Newer")?)
+            .map(|(a, b)| [a, b]))
+    }
+
     /// Whether Pin would unpin: every target is pinned already.
     pub fn all_pinned(&self) -> bool {
         let ids = self.targets();
@@ -448,11 +546,14 @@ impl Clips {
         let mut menu = vec![
             (Act::Paste, many("Paste", "Paste")),
             (Act::PastePlain, "Paste as plain text".to_string()),
-            (
-                Act::Pin,
-                if self.all_pinned() { "Unpin" } else { "Pin" }.to_string(),
-            ),
         ];
+        if self.comparable().is_some() {
+            menu.push((Act::Compare, "Compare".to_string()));
+        }
+        menu.push((
+            Act::Pin,
+            if self.all_pinned() { "Unpin" } else { "Pin" }.to_string(),
+        ));
         if n == 1 && matches!(row.kind, Kind::Files | Kind::Image) {
             menu.push((Act::Reveal, "Show in File Explorer".to_string()));
         }
@@ -612,6 +713,7 @@ fn clip_row(
         kind: c.kind,
         title: c.title(),
         meta,
+        created_at: c.created_at,
         pinned: c.pinned,
         art: art(c),
         thumb,
@@ -713,6 +815,7 @@ mod tests {
                 kind: Kind::Text,
                 title: format!("Clip {id}"),
                 meta: String::new(),
+                created_at: 100 - id,
                 pinned: id == 2,
                 art: Art::Ui("copy"),
                 thumb: None,
@@ -762,6 +865,94 @@ mod tests {
                 "Forget 3 clips"
             ]
         );
+    }
+
+    #[test]
+    fn two_texts_can_be_compared_older_first() {
+        let offered = |c: &mut Clips| {
+            c.open_menu();
+            c.menu.iter().any(|(act, _)| *act == Act::Compare)
+        };
+        let mut c = with_rows(4);
+        c.rows[1].kind = Kind::Url;
+        c.rows[3].kind = Kind::Image;
+        c.row_pressed(0, false, false);
+        assert!(!offered(&mut c), "one clip");
+        c.row_pressed(1, true, false);
+        assert!(offered(&mut c), "a text and a link");
+        let Some([Source::Clip(older), Source::Clip(newer)]) = c.comparable() else {
+            panic!()
+        };
+        assert_eq!((older.id, newer.id), (2, 1));
+        c.row_pressed(2, true, false);
+        assert!(!offered(&mut c), "three clips");
+        c.row_pressed(2, false, false);
+        c.row_pressed(3, true, false);
+        assert!(!offered(&mut c), "an image");
+    }
+
+    #[test]
+    fn copied_text_files_can_be_compared() {
+        let dir = std::env::temp_dir().join(format!("pixie-compare-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = |name: &str, bytes: &[u8]| {
+            let path = dir.join(name);
+            std::fs::write(&path, bytes).unwrap();
+            path
+        };
+        let (a, b) = (file("a.txt", b"Starfall"), file("b.txt", b"Moonforge"));
+        let picture = file("c.png", b"\x89PNG\0\0");
+        let store = Store::open(&dir.join("clips")).unwrap();
+        let mut time = 100;
+        let mut add = |content| {
+            let source_app = None;
+            time += 1;
+            let cap = pixie_clips::Captured {
+                content,
+                source_app,
+            };
+            store.insert(&cap, time).unwrap();
+        };
+        // Listed newest first: row 0 is the last of these.
+        add(ClipContent::Text("Mirelle".into()));
+        add(ClipContent::Files(vec![a.clone(), picture]));
+        add(ClipContent::Files(vec![a.clone()]));
+        add(ClipContent::Files(vec![b.clone(), a.clone()]));
+        let mut c = Clips::new(config::Clips::default());
+        c.store = Some(store);
+        c.refresh();
+        let shown = |c: &Clips| {
+            c.take_for_compare()
+                .map(|s| s.map(|s| s.map(|s| (s.name, s.text))))
+        };
+        let pair = |a: (&str, &str), b: (&str, &str)| {
+            Ok(Some([a, b].map(|(n, t)| (n.to_string(), t.to_string()))))
+        };
+
+        c.row_pressed(0, false, false);
+        c.open_menu();
+        assert!(c.menu.iter().any(|(act, _)| *act == Act::Compare));
+        assert_eq!(
+            shown(&c),
+            pair(("b.txt", "Moonforge"), ("a.txt", "Starfall")),
+            "copied together"
+        );
+        c.row_pressed(2, false, false);
+        assert_eq!(shown(&c), Ok(None), "a picture");
+        c.row_pressed(1, false, false);
+        assert_eq!(shown(&c), Ok(None), "one file");
+        c.row_pressed(3, false, true);
+        assert_eq!(
+            shown(&c),
+            pair(("Copied text", "Mirelle"), ("a.txt", "Starfall")),
+            "a text and a file"
+        );
+        c.row_pressed(0, false, false);
+        std::fs::remove_file(&b).unwrap();
+        assert!(shown(&c).unwrap_err().contains("“b.txt”"), "deleted");
+        drop(c);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

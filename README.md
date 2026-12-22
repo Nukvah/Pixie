@@ -45,7 +45,7 @@ skipped.
 | Shift+Enter | Paste as plain text (files as their paths) |
 | Ctrl+click, Shift+click, Shift+Up / Down | Select several clips; Enter pastes them together (text one per line, files as files), and Ctrl+P and Ctrl+Delete act on all of them |
 | Ctrl+A | Select every listed clip |
-| Right-click, Menu key | Paste, Paste as plain text, Pin or Unpin, Show in File Explorer, Forget |
+| Right-click, Menu key | Paste, Paste as plain text, Compare (two texts or text files), Pin or Unpin, Show in File Explorer, Forget |
 | Ctrl+S | Save the clips as a named set |
 | Tab, Shift+Tab | Show only text, links, images, files, colours, code or pinned clips |
 | Ctrl+P | Pin or unpin; pinned clips stay on top and are never removed |
@@ -53,6 +53,14 @@ skipped.
 | Ctrl+O | Show a file or image clip in File Explorer |
 | Up / Down, Page Up / Page Down | Move the selection |
 | Esc | Clear the selection, then the search, then the filter, then hide |
+
+With exactly two texts selected (links, code and colours count too), the
+right-click menu has **Compare**: a window with the older clip on the left
+and the newer one on the right, and the words that differ marked. It also
+works for text files, whether the two were copied together as one clip or
+separately, and for a text and a text file; files are read as they are now,
+up to 20 MB each. Long stretches where both agree are folded. Up / Down, Page Up / Page Down, Home
+and End scroll it, and Esc closes it.
 
 The history is kept in `%APPDATA%\pixie\clips` (`clips.db`, with images as
 PNG files beside it). Unpinned clips are forgotten after 30 days or beyond
