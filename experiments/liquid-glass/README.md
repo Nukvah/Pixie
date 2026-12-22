@@ -43,3 +43,12 @@ column), commit (private bytes) and working set.
 `cargo run --release --example snapshot -- out.ppm 1.5` renders the glass over
 a test grid, one look under the other, without Windows. A third argument, a
 PPM of the window's size, replaces the grid.
+
+## Legible designs
+
+`src/legible.rs` holds glass designed around readable text: the bend and the
+light stay in a rim along the edge, the core where the text sits is frosted,
+its colours lifted, and its tint deepened only where the backdrop is bright
+enough to hurt the faintest text's contrast (WCAG AA, 4.5:1). Pixie's glass
+styles are this file. `cargo run --release --example legible -- OUT W H
+a.ppm ...` renders every design over the given backdrops in both themes.

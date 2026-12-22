@@ -118,8 +118,9 @@ pub enum Message {
     Ready(bool),
     /// The screen behind the search bar was copied as it opened.
     GlassBackdrop(Option<glass::Backdrop>),
-    /// The glass was drawn for a window this many physical pixels tall.
-    GlassDrawn(u32, iced::widget::image::Handle),
+    /// The glass was drawn for a window this many physical pixels tall, in
+    /// this style.
+    GlassDrawn(u32, config::GlassStyle, iced::widget::image::Handle),
     /// Search again: a renamed file has reached the indexer by now.
     Refresh,
     /// Settings: look for a new version now.
@@ -130,6 +131,7 @@ pub enum Message {
     /// Settings: look for updates daily, on or off.
     ToggleUpdates(bool),
     ToggleGlass(bool),
+    PickGlassStyle(config::GlassStyle),
     /// The clips popup's search text changed.
     ClipsEdited(String),
     /// A clip was clicked: select it (Ctrl and Shift add to the selection).
@@ -256,6 +258,8 @@ pub struct App {
     pub blurred: bool,
     /// The `glass` setting: draw liquid glass behind the search bar.
     pub glass_on: bool,
+    /// The `glass_style` setting: how it looks.
+    pub glass_style: config::GlassStyle,
     /// While the search bar is open with glass: the screen behind it.
     backdrop: Option<glass::Backdrop>,
     /// The glass drawn from it for the window's current height.
@@ -515,6 +519,7 @@ fn boot(
         action_selected: 0,
         blurred: false,
         glass_on: cfg.glass,
+        glass_style: cfg.glass_style,
         backdrop: None,
         glass: None,
         scroll: 0.0,
@@ -815,11 +820,12 @@ fn update(app: &mut App, msg: Message) -> Task<Message> {
             app.backdrop = backdrop;
             draw_glass(app)
         }
-        Message::GlassDrawn(height, image) => {
-            // Only if it still fits: the window may have grown or hidden
-            // while it was being drawn.
+        Message::GlassDrawn(height, style, image) => {
+            // Only if it still fits: the window may have grown or hidden, or
+            // the style changed, while it was being drawn.
             if let Some(b) = &app.backdrop {
-                if app.visible && height == glass_height(app.height, b) {
+                if app.visible && height == glass_height(app.height, b) && style == app.glass_style
+                {
                     app.glass = Some(glass::Rendered {
                         height,
                         logical_height: height as f32 / b.scale,
@@ -887,6 +893,15 @@ fn update(app: &mut App, msg: Message) -> Task<Message> {
             Task::none()
         }
         Message::InstallUpdate => install_update(app),
+        Message::PickGlassStyle(style) => {
+            app.glass_style = style;
+            app.theme_error = config::save_glass_style(style)
+                .err()
+                .map(|e| format!("Works now, but couldn't be saved: {e}"));
+            // Drawn again in the new style if the search bar is open.
+            app.glass = None;
+            draw_glass(app)
+        }
         Message::ToggleGlass(on) => {
             app.glass_on = on;
             app.theme_error = config::save_glass(on)
@@ -1281,13 +1296,14 @@ fn draw_glass(app: &App) -> Task<Message> {
         return Task::none();
     }
     let light = ui::is_light();
+    let style = app.glass_style;
     Task::perform(
         async move {
-            let pixels = glass::render(&backdrop, height, light);
+            let pixels = glass::render(&backdrop, height, light, style);
             let image = iced::widget::image::Handle::from_rgba(backdrop.width, height, pixels);
             (height, image)
         },
-        |(height, image)| Message::GlassDrawn(height, image),
+        move |(height, image)| Message::GlassDrawn(height, style, image),
     )
 }
 

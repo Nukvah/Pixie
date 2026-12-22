@@ -6,6 +6,8 @@
 //! bend is worked out once into a small table and each pixel does a lookup
 //! plus three samples of the backdrop (one per colour, which gives the fringes).
 
+pub mod legible;
+
 pub mod glass {
     /// Where the panel sits in the window, in physical pixels.
     #[derive(Debug, Clone, Copy)]

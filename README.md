@@ -232,6 +232,8 @@ scan_limit = 400000
 recent_files = on
 # Windows: liquid glass behind the search bar, or the system's blur (on or off)
 glass = off
+# Its look: lens, clear, deep-frost, quiet or thin-rim
+glass_style = lens
 # Installed copy: look for new versions daily and download them (on or off)
 updates = on
 # Clipboard history (Windows): remember copies (on or off), and its hotkey

@@ -13,6 +13,8 @@
 //! theme = dark
 //! # Windows: liquid glass behind the search bar, or the system's blur (on or off)
 //! glass = off
+//! # Its look: lens, clear, deep-frost, quiet or thin-rim
+//! glass_style = lens
 //! # Installed on Windows: look for new versions daily and download them (on or off)
 //! updates = on
 //! # Clipboard history (Windows): record copies, and the key that opens it
@@ -31,6 +33,59 @@
 use std::path::PathBuf;
 
 use pixie_clips::PopupStyle;
+
+/// How the liquid glass behind the search bar looks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GlassStyle {
+    /// A calm frosted core where the text is, and a sharp lens along the rim.
+    Lens,
+    /// A clearer core, tinted only as much as the text needs.
+    Clear,
+    /// Heavy frost and a bright rim.
+    DeepFrost,
+    /// Frost with a faint rim and hardly any bend.
+    Quiet,
+    /// The first glass: a thin rim bends hard, the middle stays sharp.
+    ThinRim,
+}
+
+impl GlassStyle {
+    pub const ALL: [GlassStyle; 5] = [
+        GlassStyle::Lens,
+        GlassStyle::Clear,
+        GlassStyle::DeepFrost,
+        GlassStyle::Quiet,
+        GlassStyle::ThinRim,
+    ];
+
+    /// The word in `config.txt`.
+    pub fn word(self) -> &'static str {
+        match self {
+            GlassStyle::Lens => "lens",
+            GlassStyle::Clear => "clear",
+            GlassStyle::DeepFrost => "deep-frost",
+            GlassStyle::Quiet => "quiet",
+            GlassStyle::ThinRim => "thin-rim",
+        }
+    }
+
+    /// The name in Settings.
+    pub fn label(self) -> &'static str {
+        match self {
+            GlassStyle::Lens => "Lens rim",
+            GlassStyle::Clear => "Clear",
+            GlassStyle::DeepFrost => "Deep frost",
+            GlassStyle::Quiet => "Quiet",
+            GlassStyle::ThinRim => "Thin rim",
+        }
+    }
+
+    fn from_word(word: &str) -> Option<GlassStyle> {
+        GlassStyle::ALL
+            .into_iter()
+            .find(|s| s.word().eq_ignore_ascii_case(word))
+    }
+}
 
 /// Which colours Pixie uses.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -71,6 +126,8 @@ pub struct Config {
     pub theme: Theme,
     /// Liquid glass behind the search bar instead of the system's blur.
     pub glass: bool,
+    /// How the glass looks.
+    pub glass_style: GlassStyle,
     /// Look for new versions and download them in the background.
     pub updates: bool,
     /// The clipboard history.
@@ -114,6 +171,7 @@ impl Default for Config {
             recent_files: true,
             theme: Theme::Dark,
             glass: false,
+            glass_style: GlassStyle::Lens,
             updates: true,
             clips: Clips::default(),
         }
@@ -144,6 +202,11 @@ pub fn save_updates(on: bool) -> std::io::Result<()> {
 /// Saves the liquid glass setting, keeping the rest of the file as it is.
 pub fn save_glass(on: bool) -> std::io::Result<()> {
     save("glass", on_off(on))
+}
+
+/// Saves the glass style, keeping the rest of the file as it is.
+pub fn save_glass_style(style: GlassStyle) -> std::io::Result<()> {
+    save("glass_style", style.word())
 }
 
 /// Saves the theme, keeping the rest of the file as it is.
@@ -253,6 +316,11 @@ pub fn parse(text: &str) -> Config {
                     c.recent_files = on;
                 }
             }
+            ("glass_style", v) => {
+                if let Some(s) = GlassStyle::from_word(v) {
+                    c.glass_style = s;
+                }
+            }
             ("glass", v) => {
                 if let Some(on) = switch(v) {
                     c.glass = on;
@@ -324,6 +392,18 @@ mod tests {
         assert!(d.updates, "on unless turned off");
         assert!(!d.glass, "acrylic unless glass is turned on");
         assert!(parse("glass = on").glass);
+        assert_eq!(d.glass_style, GlassStyle::Lens);
+        for s in GlassStyle::ALL {
+            assert_eq!(
+                parse(&with_setting("", "glass_style", s.word())).glass_style,
+                s
+            );
+        }
+        assert_eq!(
+            parse("glass_style = Thin-Rim").glass_style,
+            GlassStyle::ThinRim
+        );
+        assert_eq!(parse("glass_style = shiny").glass_style, GlassStyle::Lens);
         assert!(!parse("updates = off").updates);
         assert_eq!(parse("theme = Light").theme, Theme::Light);
         assert_eq!(parse("theme = system").theme, Theme::System);

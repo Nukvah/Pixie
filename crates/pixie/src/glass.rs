@@ -1,5 +1,8 @@
-//! "Liquid glass" behind the search bar: the thin-rim look.
+//! "Liquid glass" behind the search bar. The styles other than the thin rim
+//! are in `glass/legible.rs`; this file has the thin rim, the screen copy
+//! and what they share.
 //!
+//! The thin rim:
 //! When the search bar opens, the part of the screen it will cover is copied
 //! once, while the window is still hidden (the window does not move while it
 //! is open, so the copy stays lined up). The glass is computed from that copy
@@ -13,6 +16,10 @@
 //! the glass again from it. Both are dropped when the window hides.
 
 use std::sync::Arc;
+
+use crate::config::GlassStyle;
+
+mod legible;
 
 /// What lies behind the window: a copy of the screen, in physical pixels,
 /// as tall as the search bar can grow.
@@ -67,12 +74,29 @@ fn tint(light: bool) -> ([f32; 3], f32) {
 }
 
 /// Draws the glass for a window `height` physical pixels tall from the top
-/// of `backdrop`. Returns RGBA rows, `backdrop.width` wide.
-pub fn render(backdrop: &Backdrop, height: u32, light: bool) -> Vec<u8> {
+/// of `backdrop`, in the given style. Returns RGBA rows, `backdrop.width`
+/// wide.
+pub fn render(backdrop: &Backdrop, height: u32, light: bool, style: GlassStyle) -> Vec<u8> {
     let w = backdrop.width;
     let h = height.clamp(1, backdrop.height);
     let src = &backdrop.pixels[..(w * h * 4) as usize];
     let s = backdrop.scale;
+    if let Some(design) = legible::design(style) {
+        let theme = if light {
+            legible::Theme::Light
+        } else {
+            legible::Theme::Dark
+        };
+        let mut out = legible::render(design, theme, src, w, h, s);
+        let row_bytes = w as usize * 4;
+        if height > h {
+            let last = out[out.len() - row_bytes..].to_vec();
+            for _ in h..height {
+                out.extend_from_slice(&last);
+            }
+        }
+        return out;
+    }
     let shape = Shape {
         width: w as f32,
         height: h as f32,
@@ -404,9 +428,11 @@ mod tests {
     #[test]
     fn draws_the_asked_height() {
         let b = backdrop(120, 90);
-        assert_eq!(render(&b, 56, false).len(), 120 * 56 * 4);
-        // Taller than the copy: still the full height, no panic.
-        assert_eq!(render(&b, 100, true).len(), 120 * 100 * 4);
+        for style in GlassStyle::ALL {
+            assert_eq!(render(&b, 56, false, style).len(), 120 * 56 * 4);
+            // Taller than the copy: still the full height, no panic.
+            assert_eq!(render(&b, 100, true, style).len(), 120 * 100 * 4);
+        }
     }
 
     #[test]
@@ -419,7 +445,7 @@ mod tests {
             height: 200,
             scale: 1.0,
         };
-        let out = render(&flat, 200, false);
+        let out = render(&flat, 200, false, GlassStyle::ThinRim);
         let i = (100 * 200 + 100) * 4;
         let ([t, ..], a) = tint(false);
         let want = (100.0 * (1.0 - a) + t * a).round() as u8;

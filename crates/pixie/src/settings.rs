@@ -79,11 +79,19 @@ pub fn view(app: &App) -> Element<'_, Message> {
     let updates = updates_section(app);
     // Only Windows can copy the screen behind the search bar.
     let glass: Element<'_, Message> = if cfg!(windows) {
-        check_box(
+        let toggle = check_box(
             app.glass_on,
             "Liquid glass behind the search bar",
             Message::ToggleGlass,
-        )
+        );
+        if app.glass_on {
+            let styles = row(crate::config::GlassStyle::ALL
+                .map(|s| choice(s.label(), s == app.glass_style, Message::PickGlassStyle(s))))
+            .spacing(6);
+            column![toggle, styles].spacing(8).into()
+        } else {
+            toggle
+        }
     } else {
         space().height(0).into()
     };
