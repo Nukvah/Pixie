@@ -4,9 +4,7 @@
 //!
 //! The window is drawn in software (iced's tiny-skia renderer). On Windows
 //! the system blurs what is behind it (acrylic) and draws the rounded
-//! corners and shadow; with the `glass` setting the search bar draws its own
-//! liquid glass over that instead (`glass.rs`). Elsewhere the panel is drawn
-//! opaque.
+//! corners and shadow; elsewhere the panel is drawn opaque.
 
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -422,29 +420,7 @@ pub fn view(app: &App, id: window::Id) -> Element<'_, Message> {
         col = col.push(footer(app));
     }
 
-    match &app.glass {
-        Some(glass) => glass_panel(glass, col.into()),
-        None => panel(app.blurred, col.into()),
-    }
-}
-
-/// The search bar over liquid glass: the glass (tint included) is the
-/// background, drawn pixel for pixel; Windows rounds the corners and draws
-/// the shadow.
-fn glass_panel<'a>(
-    glass: &'a crate::glass::Rendered,
-    content: Element<'a, Message>,
-) -> Element<'a, Message> {
-    let background = container(
-        image(glass.image.clone())
-            .width(WIDTH)
-            .height(glass.logical_height)
-            .filter_method(image::FilterMethod::Nearest),
-    )
-    .width(Fill)
-    .height(Fill)
-    .clip(true);
-    iced::widget::stack![background, container(content).width(Fill).height(Fill)].into()
+    panel(app.blurred, col.into())
 }
 
 /// The popup's panel: tinted over the system's blur, or opaque with an edge.
