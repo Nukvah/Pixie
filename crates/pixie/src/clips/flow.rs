@@ -273,6 +273,7 @@ pub fn run_act(app: &mut App, i: usize) -> Task<Message> {
     match act {
         Act::Paste => paste(app, false),
         Act::PastePlain => paste(app, true),
+        Act::Compare => super::compare::open(app),
         Act::Pin => {
             app.clips.toggle_pin();
             Task::batch([keep_in_view(app), focus_input()])

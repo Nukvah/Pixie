@@ -10,3 +10,5 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 rusqlite = { version = "0.43", features = ["bundled"] }
 png = "0.18"
+# Finds the differences between two clips (Apache-2.0, no dependencies).
+similar = { version = "3.3", default-features = false, features = ["std"] }

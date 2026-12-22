@@ -98,6 +98,12 @@ pub struct Palette {
     pub primary_hover: Color,
     /// Text on a primary button or a ticked box.
     pub on_primary: Color,
+    /// Comparing clips: a line that differs and the words in it that do, in
+    /// the left text and in the right one.
+    pub left_line: Color,
+    pub left_words: Color,
+    pub right_line: Color,
+    pub right_words: Color,
 }
 
 pub const DARK: Palette = Palette {
@@ -139,6 +145,10 @@ pub const DARK: Palette = Palette {
     primary: rgba(0x7c6cf0ff),
     primary_hover: rgba(0x8b7cf6ff),
     on_primary: rgba(0xf4f4f8ff),
+    left_line: rgba(0xff9c8f1a),
+    left_words: rgba(0xff9c8f59),
+    right_line: rgba(0x7ee0b51a),
+    right_words: rgba(0x7ee0b54d),
 };
 
 pub const LIGHT: Palette = Palette {
@@ -180,6 +190,10 @@ pub const LIGHT: Palette = Palette {
     primary: rgba(0x6248e0ff),
     primary_hover: rgba(0x7059e8ff),
     on_primary: rgba(0xffffffff),
+    left_line: rgba(0xc2392a14),
+    left_words: rgba(0xc2392a40),
+    right_line: rgba(0x1a9a6a17),
+    right_words: rgba(0x1a9a6a47),
 };
 
 static LIGHT_ON: AtomicBool = AtomicBool::new(false);
@@ -380,6 +394,9 @@ pub fn window_height(app: &App) -> f32 {
 pub fn view(app: &App, id: window::Id) -> Element<'_, Message> {
     if app.settings == Some(id) {
         return crate::settings::view(app);
+    }
+    if let Some(c) = app.compare.as_ref().filter(|c| c.window == id) {
+        return crate::clips::compare::view(c);
     }
     if app.view == crate::View::Clips {
         return crate::clips::view::view(app);

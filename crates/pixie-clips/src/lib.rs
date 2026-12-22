@@ -6,6 +6,7 @@
 
 pub mod backup;
 pub mod clip;
+pub mod compare;
 pub mod images;
 pub mod legacy;
 pub mod placement;

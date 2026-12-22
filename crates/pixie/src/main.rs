@@ -141,6 +141,8 @@ pub enum Message {
     /// The clip sets button, the tray's Clip sets… or Settings' button.
     OpenClipSets,
     ClipSets(clips::flow::SetsMsg),
+    /// The window comparing two clips was scrolled.
+    CompareScrolled(f32),
     /// Ctrl, Shift, Alt or Win went down or up (for Ctrl- and Shift-clicks).
     Modifiers(Modifiers),
     /// A filter above the clips was clicked.
@@ -259,6 +261,8 @@ pub struct App {
 
     // The Settings window, while it is open.
     pub settings: Option<window::Id>,
+    /// The window comparing two clips, while it is open.
+    pub compare: Option<clips::compare::Compare>,
     /// Settings is waiting for the keys of a new hotkey.
     pub recording: bool,
     pub hotkey_note: Option<settings::Note>,
@@ -286,6 +290,11 @@ impl App {
     /// A result is being renamed in the query field.
     pub fn is_renaming(&self) -> bool {
         self.renaming.is_some()
+    }
+
+    /// This window compares two clips.
+    fn is_compare(&self, id: window::Id) -> bool {
+        self.compare.as_ref().is_some_and(|c| c.window == id)
     }
 }
 
@@ -328,6 +337,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .title(|app: &App, id| {
             if app.settings == Some(id) {
                 "Pixie Settings".to_string()
+            } else if app.is_compare(id) {
+                "Compare texts".to_string()
             } else {
                 "Pixie".to_string()
             }
@@ -502,6 +513,7 @@ fn boot(
         scroll: 0.0,
         height: 0.0,
         settings: None,
+        compare: None,
         recording: false,
         hotkey_note: None,
         autostart: autostart::enabled(),
@@ -627,6 +639,8 @@ fn update(app: &mut App, msg: Message) -> Task<Message> {
                 on_key(app, key, mods)
             } else if Some(id) == app.settings {
                 on_settings_key(app, key, physical, mods)
+            } else if app.is_compare(id) {
+                clips::compare::on_key(app, key)
             } else {
                 Task::none()
             }
@@ -645,10 +659,13 @@ fn update(app: &mut App, msg: Message) -> Task<Message> {
             app.had_focus = true;
             Task::none()
         }
-        Message::Focused(id) if Some(id) == app.settings => theme::refresh(app),
+        Message::Focused(id) if Some(id) == app.settings || app.is_compare(id) => {
+            theme::refresh(app)
+        }
         Message::FocusLost(id) if id == app.window && app.visible && app.had_focus => hide(app),
         Message::Focused(_) | Message::FocusLost(_) => Task::none(),
         Message::CloseRequested(id) if Some(id) == app.settings => close_settings(app),
+        Message::CloseRequested(id) if app.is_compare(id) => clips::compare::close(app),
         Message::CloseRequested(_) => Task::none(),
         Message::RecordHotkey => {
             stop_recording(app);
@@ -693,6 +710,10 @@ fn update(app: &mut App, msg: Message) -> Task<Message> {
             }
         }
         Message::ClipSets(m) => clips::flow::on_sets(app, m),
+        Message::CompareScrolled(y) => {
+            clips::compare::scrolled(app, y);
+            Task::none()
+        }
         Message::Modifiers(m) => {
             app.modifiers = m;
             Task::none()
