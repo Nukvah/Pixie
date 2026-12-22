@@ -1,6 +1,6 @@
 # Packaging
 
-Pixie ships as one Windows installer, `Pixie-1.0.1-setup-x64.exe`, about 3 MB (pixie.exe and
+Pixie ships as one Windows installer, `Pixie-1.1.0-setup-x64.exe`, about 3 MB (pixie.exe and
 pixie-indexer.exe, about 10 MB unpacked). It is built by [`build.ps1`](build.ps1) into
 `target\package\`, and by the **Packages** workflow on GitHub (Actions › Packages › Run
 workflow), which keeps it as a downloadable artifact. Pushing a version tag (`v1.1.0`, or run
@@ -16,7 +16,8 @@ powershell -ExecutionPolicy Bypass -File packaging\build.ps1                    
 
 Pixie starts at **1.0**; the next releases are 1.1, 1.2 and so on (1.1.1 for a quick fix).
 The version lives in `[workspace.package]` in the root `Cargo.toml`. Each release has its notes in
-`docs/releases/X.Y.Z.md`; their `- ` lines are what Settings shows about a new version.
+`docs/releases/X.Y.Z.md`; their `- ` lines are what Settings shows about a new version
+(the first six), and the whole file is the text of the GitHub release.
 
 ## The installer
 
@@ -38,6 +39,10 @@ For the whole computer, so it asks for administrator rights once:
 - Pixie is started through Explorer, never by the installer itself, so it runs as the
   signed-in user and not as administrator.
 - Installed apps lists Pixie with its icon, version and size.
+- Wisp (the clipboard manager that became part of Pixie) is not touched by the installer. It is
+  installed per user, while this one runs as administrator, maybe as another account, and
+  silently in an update. Instead Pixie itself, the first time it starts in the open, offers to
+  uninstall it, after copying its clips (`crates/pixie/src/clips/wisp.rs`).
 
 A silent run (`/S`, what the updater does) keeps the choices as they are: the service if it
 is installed, the shortcuts that exist, start-up as it is set. `/RELAUNCH` starts Pixie

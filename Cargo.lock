@@ -2697,7 +2697,7 @@ dependencies = [
 
 [[package]]
 name = "pixie"
-version = "1.0.1"
+version = "1.1.0"
 dependencies = [
  "arboard",
  "base64 0.22.1",
@@ -2722,7 +2722,7 @@ dependencies = [
 
 [[package]]
 name = "pixie-clips"
-version = "1.0.1"
+version = "1.1.0"
 dependencies = [
  "png 0.18.1",
  "rusqlite",
@@ -2733,14 +2733,14 @@ dependencies = [
 
 [[package]]
 name = "pixie-core"
-version = "1.0.1"
+version = "1.1.0"
 dependencies = [
  "nucleo-matcher",
 ]
 
 [[package]]
 name = "pixie-index"
-version = "1.0.1"
+version = "1.1.0"
 dependencies = [
  "memchr",
  "nucleo-matcher",
@@ -2750,7 +2750,7 @@ dependencies = [
 
 [[package]]
 name = "pixie-indexer"
-version = "1.0.1"
+version = "1.1.0"
 dependencies = [
  "pixie-index",
  "rayon",

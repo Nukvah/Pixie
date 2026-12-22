@@ -315,8 +315,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         return Err("Pixie is still running".into());
     }
+    // Started at sign-in: stay hidden until the hotkey.
+    let background = std::env::args().any(|a| a == autostart::BACKGROUND);
     // Clips and settings a Wisp left on this computer, brought over once.
-    let imported = clips::import::run();
+    // Before the hotkeys: an uninstalled Wisp lets go of Alt+V. No question
+    // pops up at sign-in; setup and updates start Pixie in the open.
+    let imported = clips::import::run(!background);
     let cfg = config::load();
     let (tx, rx) = unbounded::<Outside>();
     *OUTSIDE.lock().unwrap() = Some(rx);
@@ -327,8 +331,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         });
     }
 
-    // Started at sign-in: stay hidden until the hotkey.
-    let background = std::env::args().any(|a| a == autostart::BACKGROUND);
     {
         let tx = tx.clone();
         GlobalHotKeyEvent::set_event_handler(Some(move |ev: GlobalHotKeyEvent| {
