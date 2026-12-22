@@ -21,7 +21,8 @@ use std::sync::Arc;
 
 use iced::widget::image;
 use iced::Color;
-use pixie_clips::clip::{now_secs, relative_time};
+use pixie_clips::clip::{combine, now_secs, relative_time};
+use pixie_clips::sets::{SetRow, Sets};
 use pixie_clips::{images, Clip, ClipContent, Filter, Kind, Store};
 
 use crate::config;
@@ -67,6 +68,34 @@ pub struct ClipRow {
     pub swatch: Option<Color>,
 }
 
+/// What the clips popup shows below its search field.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Page {
+    /// The clip list.
+    List,
+    /// The right-click menu for the selected clip (or marked clips).
+    Menu,
+    /// Clip sets: save, load, update, delete, undo a switch.
+    Sets,
+}
+
+/// An entry of the right-click menu.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Act {
+    Paste,
+    PastePlain,
+    Pin,
+    Reveal,
+    Forget,
+}
+
+/// A Delete or Update click on the sets page, waiting to be confirmed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Confirm {
+    Delete(PathBuf),
+    Update(PathBuf),
+}
+
 pub struct Clips {
     pub settings: config::Clips,
     /// The UI's own connection; the listener thread has another.
@@ -90,6 +119,25 @@ pub struct Clips {
     thumbs: HashMap<i64, image::Handle>,
     /// The window that was in front before the popup opened; paste goes there.
     pub previous: isize,
+
+    /// Clips marked for a multiple selection, and the row Shift extends from.
+    pub marked: Vec<i64>,
+    anchor: usize,
+    /// The row under the mouse pointer.
+    pub hovered: Option<usize>,
+    pub page: Page,
+    /// The right-click menu's entries, and the one picked with the arrows.
+    pub menu: Vec<(Act, String)>,
+    pub menu_selected: usize,
+
+    sets: Sets,
+    pub set_rows: Vec<SetRow>,
+    pub snapshot_rows: Vec<SetRow>,
+    /// The name typed for a new set.
+    pub set_name: String,
+    /// What the last action on the sets page did: Ok to say, Err to warn.
+    pub sets_outcome: Option<Result<String, String>>,
+    pub confirm: Option<Confirm>,
 }
 
 impl Clips {
@@ -109,6 +157,18 @@ impl Clips {
             scroll: 0.0,
             thumbs: HashMap::new(),
             previous: 0,
+            marked: Vec::new(),
+            anchor: 0,
+            hovered: None,
+            page: Page::List,
+            menu: Vec::new(),
+            menu_selected: 0,
+            sets: Sets::new(dir().join("Clip sets")),
+            set_rows: Vec::new(),
+            snapshot_rows: Vec::new(),
+            set_name: String::new(),
+            sets_outcome: None,
+            confirm: None,
         };
         clips.apply_switches();
         clips
@@ -184,6 +244,12 @@ impl Clips {
         self.selected = 0;
         self.scroll = 0.0;
         self.status.clear();
+        self.marked.clear();
+        self.anchor = 0;
+        self.hovered = None;
+        self.page = Page::List;
+        self.confirm = None;
+        self.sets_outcome = None;
         self.refresh();
     }
 
@@ -210,12 +276,75 @@ impl Clips {
         if self.selected >= self.rows.len() {
             self.selected = self.rows.len().saturating_sub(1);
         }
+        // Marks stay on clips that are still listed.
+        let rows = &self.rows;
+        self.marked.retain(|id| rows.iter().any(|r| r.id == *id));
         let narrowed = !self.query.trim().is_empty() || self.filter != Filter::All;
         self.count_label = count_label(narrowed, matches, total);
     }
 
     pub fn selected_id(&self) -> Option<i64> {
         self.rows.get(self.selected).map(|r| r.id)
+    }
+
+    /// Whether a row is part of a multiple selection.
+    pub fn is_marked(&self, id: i64) -> bool {
+        self.marked.len() > 1 && self.marked.contains(&id)
+    }
+
+    /// A row was clicked or reached with the arrows: plainly it selects just
+    /// that row, with Ctrl it is added or removed, with Shift the rows from
+    /// the last plain or Ctrl press to it are selected.
+    pub fn row_pressed(&mut self, index: usize, shift: bool, ctrl: bool) {
+        let ids: Vec<i64> = self.rows.iter().map(|r| r.id).collect();
+        let Some(&id) = ids.get(index) else { return };
+        if shift {
+            let (a, b) = (self.anchor.min(index), self.anchor.max(index));
+            self.marked = ids[a..=b.min(ids.len() - 1)].to_vec();
+        } else if ctrl {
+            if self.marked.is_empty() {
+                if let Some(&cur) = ids.get(self.selected) {
+                    self.marked.push(cur);
+                }
+            }
+            if let Some(pos) = self.marked.iter().position(|m| *m == id) {
+                self.marked.remove(pos);
+            } else {
+                self.marked.push(id);
+            }
+            self.anchor = index;
+        } else {
+            self.marked.clear();
+            self.anchor = index;
+        }
+        self.selected = index;
+    }
+
+    /// Ctrl+A: every listed clip.
+    pub fn select_all(&mut self) {
+        self.marked = self.rows.iter().map(|r| r.id).collect();
+    }
+
+    /// The clips an action applies to: the marked ones when the selected
+    /// row is among them, else the selected row. In list order.
+    fn targets(&self) -> Vec<i64> {
+        let Some(id) = self.selected_id() else {
+            return Vec::new();
+        };
+        if self.is_marked(id) {
+            self.rows
+                .iter()
+                .map(|r| r.id)
+                .filter(|i| self.marked.contains(i))
+                .collect()
+        } else {
+            vec![id]
+        }
+    }
+
+    /// How many clips an action would apply to.
+    pub fn target_count(&self) -> usize {
+        self.targets().len()
     }
 
     /// Tab and Shift+Tab: the next or previous kind of clip.
@@ -228,30 +357,56 @@ impl Clips {
         self.refresh();
     }
 
-    /// The selected clip's whole content, for pasting; it moves to the top.
-    pub fn take_for_paste(&mut self) -> Result<Option<ClipContent>, String> {
-        let (Some(store), Some(id)) = (self.store.as_ref(), self.selected_id()) else {
+    /// What to paste: the selected clip, or the marked clips together (text
+    /// one per line, files as files). They move to the top of the history.
+    pub fn take_for_paste(&mut self, plain: bool) -> Result<Option<ClipContent>, String> {
+        let ids = self.targets();
+        let Some(store) = self.store.as_ref() else {
             return Ok(None);
         };
-        let content = store
-            .content(id)
-            .map_err(|e| format!("Couldn't read the clip: {e}"))?;
-        if content.is_some() {
-            let _ = store.touch(id, now_secs());
+        let mut contents = Vec::new();
+        for &id in &ids {
+            if let Some(c) = store
+                .content(id)
+                .map_err(|e| format!("Couldn't read the clip: {e}"))?
+            {
+                contents.push(c);
+            }
         }
-        Ok(content)
+        let Some(content) = combine(contents, plain) else {
+            return Ok(None);
+        };
+        let now = now_secs();
+        for &id in ids.iter().rev() {
+            let _ = store.touch(id, now);
+        }
+        Ok(Some(content))
     }
 
-    /// Ctrl+P: pin the selected clip, or unpin it. Pinned clips stay on top
-    /// and are never removed.
+    /// Whether Pin would unpin: every target is pinned already.
+    pub fn all_pinned(&self) -> bool {
+        let ids = self.targets();
+        !ids.is_empty()
+            && self
+                .rows
+                .iter()
+                .filter(|r| ids.contains(&r.id))
+                .all(|r| r.pinned)
+    }
+
+    /// Ctrl+P: pin the selected (or marked) clips, or unpin them when all
+    /// are pinned. Pinned clips stay on top and are never removed.
     pub fn toggle_pin(&mut self) {
-        let (Some(store), Some(row)) = (self.store.as_ref(), self.rows.get(self.selected)) else {
+        let ids = self.targets();
+        let pin = !self.all_pinned();
+        let (Some(store), Some(id)) = (self.store.as_ref(), self.selected_id()) else {
             return;
         };
-        let id = row.id;
-        if let Err(e) = store.set_pinned(id, !row.pinned) {
-            self.status = format!("Couldn't change that: {e}");
-            return;
+        for &i in &ids {
+            if let Err(e) = store.set_pinned(i, pin) {
+                self.status = format!("Couldn't change that: {e}");
+                break;
+            }
         }
         self.refresh();
         if let Some(i) = self.rows.iter().position(|r| r.id == id) {
@@ -259,17 +414,130 @@ impl Clips {
         }
     }
 
-    /// Ctrl+Delete: forget the selected clip.
+    /// Ctrl+Delete: forget the selected (or marked) clips.
     pub fn forget(&mut self) {
-        let (Some(store), Some(id)) = (self.store.as_ref(), self.selected_id()) else {
+        let ids = self.targets();
+        let Some(store) = self.store.as_ref() else {
             return;
         };
-        if let Err(e) = store.delete(id) {
-            self.status = format!("Couldn't forget the clip: {e}");
-            return;
+        for &id in &ids {
+            if let Err(e) = store.delete(id) {
+                self.status = format!("Couldn't forget the clip: {e}");
+                break;
+            }
+            self.thumbs.remove(&id);
         }
-        self.thumbs.remove(&id);
+        self.marked.clear();
         self.refresh();
+    }
+
+    /// Right-click or the Menu key: the actions for the selected clip, or
+    /// for all marked clips when it is one of them.
+    pub fn open_menu(&mut self) {
+        let Some(row) = self.rows.get(self.selected) else {
+            return;
+        };
+        let n = self.target_count();
+        let many = |one: &str, verb: &str| {
+            if n > 1 {
+                format!("{verb} {n} clips")
+            } else {
+                one.to_string()
+            }
+        };
+        let mut menu = vec![
+            (Act::Paste, many("Paste", "Paste")),
+            (Act::PastePlain, "Paste as plain text".to_string()),
+            (
+                Act::Pin,
+                if self.all_pinned() { "Unpin" } else { "Pin" }.to_string(),
+            ),
+        ];
+        if n == 1 && matches!(row.kind, Kind::Files | Kind::Image) {
+            menu.push((Act::Reveal, "Show in File Explorer".to_string()));
+        }
+        menu.push((Act::Forget, many("Forget", "Forget")));
+        self.menu = menu;
+        self.menu_selected = 0;
+        self.page = Page::Menu;
+    }
+
+    // Clip sets.
+
+    pub fn sets_dir(&self) -> &std::path::Path {
+        self.sets.dir()
+    }
+
+    /// Opens the sets page; it lists the sets and previous clips afresh.
+    pub fn open_sets(&mut self) {
+        self.page = Page::Sets;
+        self.confirm = None;
+        self.sets_outcome = None;
+        self.refresh_sets();
+    }
+
+    pub fn refresh_sets(&mut self) {
+        let Some(store) = self.store.as_ref() else {
+            return;
+        };
+        (self.set_rows, self.snapshot_rows) = self.sets.rows(store, now_secs());
+    }
+
+    pub fn can_undo_switch(&self) -> bool {
+        !self.snapshot_rows.is_empty()
+    }
+
+    pub fn save_set(&mut self) {
+        let Some(store) = self.store.as_ref() else {
+            return;
+        };
+        let outcome = self.sets.save(store, &self.set_name, now_secs());
+        if outcome.is_ok() {
+            self.set_name.clear();
+        }
+        self.after_sets(outcome, false);
+    }
+
+    pub fn update_set(&mut self, path: &std::path::Path) {
+        let Some(store) = self.store.as_ref() else {
+            return;
+        };
+        let outcome = self.sets.update(store, path, now_secs());
+        self.after_sets(outcome, false);
+    }
+
+    pub fn load_set(&mut self, path: &std::path::Path) {
+        let Some(store) = self.store.as_ref() else {
+            return;
+        };
+        let outcome = self.sets.load(store, path, now_secs());
+        self.after_sets(outcome, true);
+    }
+
+    pub fn undo_switch(&mut self) {
+        let Some(store) = self.store.as_ref() else {
+            return;
+        };
+        let outcome = self.sets.undo(store, now_secs());
+        self.after_sets(outcome, true);
+    }
+
+    pub fn delete_set(&mut self, path: &std::path::Path) {
+        let outcome = self.sets.delete(path);
+        self.after_sets(outcome, false);
+    }
+
+    fn after_sets(&mut self, outcome: Result<String, String>, clips_changed: bool) {
+        self.confirm = None;
+        self.sets_outcome = Some(outcome);
+        if clips_changed {
+            self.thumbs.clear();
+            self.marked.clear();
+            self.selected = 0;
+            self.scroll = 0.0;
+            self.refresh();
+        }
+        self.refresh_sets();
     }
 
     /// Settings: forget every clip but the pinned ones.
@@ -285,6 +553,9 @@ impl Clips {
 
     /// Ctrl+O: the file or image to show in File Explorer.
     pub fn selected_path(&self) -> Option<PathBuf> {
+        if self.target_count() > 1 {
+            return None;
+        }
         let (store, id) = (self.store.as_ref()?, self.selected_id()?);
         match store.content(id).ok()?? {
             ClipContent::Files(paths) => paths.into_iter().next(),
@@ -433,6 +704,65 @@ fn start_capture(switches: Arc<CaptureOptions>, captured: impl Fn() + Send + 'st
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn with_rows(n: i64) -> Clips {
+        let mut c = Clips::new(config::Clips::default());
+        c.rows = (1..=n)
+            .map(|id| ClipRow {
+                id,
+                kind: Kind::Text,
+                title: format!("Clip {id}"),
+                meta: String::new(),
+                pinned: id == 2,
+                art: Art::Ui("copy"),
+                thumb: None,
+                swatch: None,
+            })
+            .collect();
+        c
+    }
+
+    #[test]
+    fn clicks_select_one_add_with_ctrl_and_range_with_shift() {
+        let mut c = with_rows(5);
+        c.row_pressed(1, false, false);
+        assert_eq!(c.targets(), [2]);
+        c.row_pressed(3, false, true);
+        assert_eq!(c.targets(), [2, 4], "Ctrl adds, in list order");
+        c.row_pressed(1, false, true);
+        assert_eq!(c.selected, 1);
+        assert_eq!(c.targets(), [2], "Ctrl on a marked row removes it");
+        c.row_pressed(0, false, false);
+        c.row_pressed(2, true, false);
+        assert_eq!(c.targets(), [1, 2, 3], "Shift selects the range");
+        c.row_pressed(4, false, false);
+        assert_eq!(c.targets(), [5], "a plain click starts over");
+        c.select_all();
+        assert_eq!(c.target_count(), 5);
+    }
+
+    #[test]
+    fn menu_names_how_many_and_offers_unpin_when_all_are_pinned() {
+        let mut c = with_rows(3);
+        c.row_pressed(1, false, false);
+        c.open_menu();
+        assert_eq!(c.page, Page::Menu);
+        let labels: Vec<&str> = c.menu.iter().map(|(_, l)| l.as_str()).collect();
+        assert_eq!(labels, ["Paste", "Paste as plain text", "Unpin", "Forget"]);
+        c.row_pressed(0, false, false);
+        c.row_pressed(2, true, false);
+        c.open_menu();
+        let labels: Vec<&str> = c.menu.iter().map(|(_, l)| l.as_str()).collect();
+        assert_eq!(
+            labels,
+            [
+                "Paste 3 clips",
+                "Paste as plain text",
+                "Pin",
+                "Forget 3 clips"
+            ]
+        );
+    }
 
     #[test]
     fn counts_read_naturally() {

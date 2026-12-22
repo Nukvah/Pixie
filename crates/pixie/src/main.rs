@@ -128,8 +128,21 @@ pub enum Message {
     ToggleGlass(bool),
     /// The clips popup's search text changed.
     ClipsEdited(String),
-    /// A clip was clicked: paste it.
-    ClipClicked(usize),
+    /// A clip was clicked: select it (Ctrl and Shift add to the selection).
+    ClipPressed(usize),
+    /// A clip was double-clicked: paste it.
+    ClipDouble(usize),
+    /// A clip was right-clicked: its menu.
+    ClipMenu(usize),
+    /// The mouse pointer is over this clip, or over none.
+    ClipHover(Option<usize>),
+    /// An entry of a clip's menu was clicked.
+    ClipAct(usize),
+    /// The clip sets button, the tray's Clip sets… or Settings' button.
+    OpenClipSets,
+    ClipSets(clips::flow::SetsMsg),
+    /// Ctrl, Shift, Alt or Win went down or up (for Ctrl- and Shift-clicks).
+    Modifiers(Modifiers),
     /// A filter above the clips was clicked.
     ClipsFilter(pixie_clips::Filter),
     ClipsScrolled(f32),
@@ -187,6 +200,8 @@ pub struct App {
     pub clips_info: Option<String>,
     /// For threads started later (recording turned on in Settings).
     tx: UnboundedSender<Outside>,
+    /// The modifier keys held now, for Ctrl- and Shift-clicks on clips.
+    modifiers: Modifiers,
     index: Index,
     shown: Shown,
     hidden_at: Option<Instant>,
@@ -453,6 +468,7 @@ fn boot(
         clips_error: None,
         clips_info: None,
         tx: tx.clone(),
+        modifiers: Modifiers::default(),
         index,
         shown: Shown::Nothing,
         hidden_at: None,
@@ -540,6 +556,9 @@ fn subscription(_: &App) -> Subscription<Message> {
             Event::Window(window::Event::Unfocused) => Some(Message::FocusLost(id)),
             Event::Window(window::Event::CloseRequested) => Some(Message::CloseRequested(id)),
             Event::Window(window::Event::Resized(size)) => Some(Message::Resized(id, size)),
+            Event::Keyboard(iced::keyboard::Event::ModifiersChanged(m)) => {
+                Some(Message::Modifiers(m))
+            }
             _ => None,
         }),
         #[cfg(not(windows))]
@@ -658,7 +677,26 @@ fn update(app: &mut App, msg: Message) -> Task<Message> {
             Task::none()
         }
         Message::ClipsEdited(text) => clips::flow::edited(app, text),
-        Message::ClipClicked(row) => clips::flow::clicked(app, row),
+        Message::ClipPressed(row) => clips::flow::pressed(app, row),
+        Message::ClipDouble(row) => clips::flow::double_pressed(app, row),
+        Message::ClipMenu(row) => clips::flow::right_pressed(app, row),
+        Message::ClipHover(row) => {
+            app.clips.hovered = row;
+            Task::none()
+        }
+        Message::ClipAct(i) => clips::flow::run_act(app, i),
+        Message::OpenClipSets => {
+            if app.visible && app.view == View::Clips {
+                clips::flow::open_sets(app)
+            } else {
+                clips::flow::show_sets(app)
+            }
+        }
+        Message::ClipSets(m) => clips::flow::on_sets(app, m),
+        Message::Modifiers(m) => {
+            app.modifiers = m;
+            Task::none()
+        }
         Message::ClipsFilter(f) => clips::flow::pick_filter(app, f),
         Message::ClipsScrolled(y) => {
             app.clips.scroll = y;
@@ -704,6 +742,7 @@ fn update(app: &mut App, msg: Message) -> Task<Message> {
         }
         Message::Outside(Outside::Captured) => clips::flow::captured(app),
         Message::Outside(Outside::Tray(tray::Pick::Clips)) => clips::flow::show(app),
+        Message::Outside(Outside::Tray(tray::Pick::ClipSets)) => clips::flow::show_sets(app),
         Message::Outside(Outside::Tray(tray::Pick::Pause)) => {
             clips::flow::toggle_pause(app);
             Task::none()

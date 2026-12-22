@@ -145,8 +145,23 @@ pub fn ui_svg(name: &str) -> Option<&'static str> {
         };
     }
     table!(
-        "search", "gear", "globe", "lock", "moon", "refresh", "close", "monitor", "clock",
-        "download", "list", "link", "copy", "star", "pause", "trash"
+        "search",
+        "gear",
+        "globe",
+        "lock",
+        "moon",
+        "refresh",
+        "close",
+        "monitor",
+        "clock",
+        "download",
+        "list",
+        "link",
+        "copy",
+        "star",
+        "pause",
+        "trash",
+        "arrow-left-long"
     )
 }
 

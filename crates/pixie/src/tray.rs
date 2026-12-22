@@ -1,6 +1,6 @@
 //! Pixie's icon in the notification area (Windows only for now): a click
-//! opens the search bar, and its menu has Open, Clipboard history, Pause
-//! recording, Settings and Quit.
+//! opens the search bar, and its menu has Open, Clipboard history, Clip
+//! sets, Pause recording, Settings and Quit.
 //!
 //! The icon is drawn here rather than shipped as a file.
 
@@ -10,6 +10,8 @@ pub enum Pick {
     Open,
     /// The clipboard history.
     Clips,
+    /// The clipboard history's clip sets.
+    ClipSets,
     /// Pause recording copies, or go on.
     Pause,
     Settings,
@@ -74,6 +76,7 @@ mod imp {
         icon: TrayIcon,
         open: MenuItem,
         clips: MenuItem,
+        sets: MenuItem,
         pause: CheckMenuItem,
     }
 
@@ -92,11 +95,13 @@ mod imp {
 
             let open = MenuItem::with_id("open", open_label(hotkey), true, None);
             let clips = MenuItem::with_id("clips", clips_label(clips_hotkey), true, None);
+            let sets = MenuItem::with_id("sets", "Clip sets…", true, None);
             let pause = CheckMenuItem::with_id("pause", "Pause recording", true, false, None);
             let menu = Menu::new();
             menu.append_items(&[
                 &open,
                 &clips,
+                &sets,
                 &pause,
                 &PredefinedMenuItem::separator(),
                 &MenuItem::with_id("settings", "Settings…", true, None),
@@ -110,6 +115,7 @@ mod imp {
                 match e.id.0.as_str() {
                     "open" => pick(Pick::Open),
                     "clips" => pick(Pick::Clips),
+                    "sets" => pick(Pick::ClipSets),
                     "pause" => pick(Pick::Pause),
                     "settings" => pick(Pick::Settings),
                     "quit" => pick(Pick::Quit),
@@ -138,6 +144,7 @@ mod imp {
                 icon,
                 open,
                 clips,
+                sets,
                 pause,
             })
         }
@@ -151,6 +158,7 @@ mod imp {
         /// Whether the clipboard history is on, and its hotkey.
         pub fn set_clips(&self, on: bool, hotkey: &str) {
             self.clips.set_enabled(on);
+            self.sets.set_enabled(on);
             self.clips.set_text(clips_label(hotkey));
             self.pause.set_enabled(on);
         }

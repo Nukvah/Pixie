@@ -6,7 +6,7 @@ use iced::widget::operation;
 use iced::{window, Task};
 use pixie_clips::{Filter, PopupStyle};
 
-use super::view;
+use super::{view, Act, Page};
 use crate::{config, settings, App, Message, View};
 
 /// The clips hotkey was pressed, or the tray's Clipboard history picked.
@@ -123,18 +123,29 @@ pub fn captured(app: &mut App) -> Task<Message> {
 }
 
 pub fn on_key(app: &mut App, key: Key, mods: Modifiers) -> Task<Message> {
+    match app.clips.page {
+        Page::List => on_list_key(app, key, mods),
+        Page::Menu => on_menu_key(app, key),
+        Page::Sets => on_sets_key(app, key),
+    }
+}
+
+fn on_list_key(app: &mut App, key: Key, mods: Modifiers) -> Task<Message> {
     match key.as_ref() {
-        Key::Named(Named::ArrowUp) => move_selection(app, -1),
-        Key::Named(Named::ArrowDown) => move_selection(app, 1),
-        Key::Named(Named::PageUp) => move_selection(app, -7),
-        Key::Named(Named::PageDown) => move_selection(app, 7),
+        Key::Named(Named::ArrowUp) => move_selection(app, -1, mods.shift()),
+        Key::Named(Named::ArrowDown) => move_selection(app, 1, mods.shift()),
+        Key::Named(Named::PageUp) => move_selection(app, -7, mods.shift()),
+        Key::Named(Named::PageDown) => move_selection(app, 7, mods.shift()),
         Key::Named(Named::Tab) => {
             app.clips.cycle_filter(mods.shift());
             Task::batch([scroll_to(0.0), focus_input()])
         }
         Key::Named(Named::Escape) => {
             let c = &mut app.clips;
-            if !c.query.is_empty() {
+            if c.marked.len() > 1 {
+                c.marked.clear();
+                Task::none()
+            } else if !c.query.is_empty() {
                 c.query.clear();
                 c.selected = 0;
                 c.refresh();
@@ -146,6 +157,14 @@ pub fn on_key(app: &mut App, key: Key, mods: Modifiers) -> Task<Message> {
             }
         }
         Key::Named(Named::Enter) => paste(app, mods.shift()),
+        Key::Named(Named::ContextMenu) => {
+            app.clips.open_menu();
+            Task::none()
+        }
+        Key::Named(Named::F10) if mods.shift() => {
+            app.clips.open_menu();
+            Task::none()
+        }
         Key::Named(Named::Delete) if mods.control() => {
             app.clips.forget();
             Task::none()
@@ -156,6 +175,11 @@ pub fn on_key(app: &mut App, key: Key, mods: Modifiers) -> Task<Message> {
                 keep_in_view(app)
             } else if ch.eq_ignore_ascii_case("o") {
                 reveal(app)
+            } else if ch.eq_ignore_ascii_case("a") {
+                app.clips.select_all();
+                Task::none()
+            } else if ch.eq_ignore_ascii_case("s") {
+                open_sets(app)
             } else {
                 Task::none()
             }
@@ -164,20 +188,113 @@ pub fn on_key(app: &mut App, key: Key, mods: Modifiers) -> Task<Message> {
     }
 }
 
-pub fn clicked(app: &mut App, row: usize) -> Task<Message> {
-    app.clips.selected = row;
+fn on_menu_key(app: &mut App, key: Key) -> Task<Message> {
+    let c = &mut app.clips;
+    match key.as_ref() {
+        Key::Named(Named::ArrowUp) => {
+            c.menu_selected = c.menu_selected.saturating_sub(1);
+            Task::none()
+        }
+        Key::Named(Named::ArrowDown) => {
+            c.menu_selected = (c.menu_selected + 1).min(c.menu.len().saturating_sub(1));
+            Task::none()
+        }
+        Key::Named(Named::Enter) => run_act(app, app.clips.menu_selected),
+        Key::Named(Named::Escape | Named::Tab) => back(app),
+        _ => Task::none(),
+    }
+}
+
+fn on_sets_key(app: &mut App, key: Key) -> Task<Message> {
+    // Enter in the name field saves (the field reports it).
+    if key == Key::Named(Named::Escape) && app.clips.confirm.take().is_none() {
+        return back(app);
+    }
+    Task::none()
+}
+
+/// Back from the menu or the sets page to the list.
+pub fn back(app: &mut App) -> Task<Message> {
+    let c = &mut app.clips;
+    c.page = Page::List;
+    c.confirm = None;
+    c.sets_outcome = None;
+    Task::batch([focus_input(), scroll_to(c.scroll)])
+}
+
+/// Ctrl+S or the sets button: the sets page, ready to type a name.
+pub fn open_sets(app: &mut App) -> Task<Message> {
+    app.clips.open_sets();
+    operation::focus(view::SET_NAME)
+}
+
+/// A row was clicked: select it (Ctrl adds or removes it, Shift selects
+/// the rows up to it).
+pub fn pressed(app: &mut App, row: usize) -> Task<Message> {
+    let (shift, ctrl) = (app.modifiers.shift(), app.modifiers.control());
+    app.clips.row_pressed(row, shift, ctrl);
+    focus_input()
+}
+
+/// A double-click pastes the row (or the marked rows with it).
+pub fn double_pressed(app: &mut App, row: usize) -> Task<Message> {
+    if !app
+        .clips
+        .rows
+        .get(row)
+        .is_some_and(|r| app.clips.is_marked(r.id))
+    {
+        app.clips.row_pressed(row, false, false);
+    }
     paste(app, false)
 }
 
-fn move_selection(app: &mut App, delta: isize) -> Task<Message> {
+/// A right-click opens the menu for the row, or for the marked rows when
+/// it is one of them.
+pub fn right_pressed(app: &mut App, row: usize) -> Task<Message> {
+    let Some(id) = app.clips.rows.get(row).map(|r| r.id) else {
+        return Task::none();
+    };
+    if app.clips.is_marked(id) {
+        app.clips.selected = row;
+    } else {
+        app.clips.row_pressed(row, false, false);
+    }
+    app.clips.open_menu();
+    Task::none()
+}
+
+/// An entry of the right-click menu, by its place.
+pub fn run_act(app: &mut App, i: usize) -> Task<Message> {
+    let Some((act, _)) = app.clips.menu.get(i).cloned() else {
+        return Task::none();
+    };
+    app.clips.page = Page::List;
+    match act {
+        Act::Paste => paste(app, false),
+        Act::PastePlain => paste(app, true),
+        Act::Pin => {
+            app.clips.toggle_pin();
+            Task::batch([keep_in_view(app), focus_input()])
+        }
+        Act::Reveal => reveal(app),
+        Act::Forget => {
+            app.clips.forget();
+            focus_input()
+        }
+    }
+}
+
+fn move_selection(app: &mut App, delta: isize, extend: bool) -> Task<Message> {
     let c = &mut app.clips;
     if c.rows.is_empty() {
         return Task::none();
     }
-    c.selected = c
+    let to = c
         .selected
         .saturating_add_signed(delta)
         .min(c.rows.len() - 1);
+    c.row_pressed(to, extend, false);
     keep_in_view(app)
 }
 
@@ -200,7 +317,7 @@ fn keep_in_view(app: &mut App) -> Task<Message> {
 /// in front gets focus back and Ctrl+V is pressed there. Shift+Enter
 /// pastes text without formatting and files as their paths.
 fn paste(app: &mut App, plain: bool) -> Task<Message> {
-    let content = match app.clips.take_for_paste() {
+    let content = match app.clips.take_for_paste(plain) {
         Ok(Some(c)) => c,
         Ok(None) => {
             app.clips.refresh();
@@ -352,4 +469,54 @@ pub fn sync_tray(app: &App) {
         t.set_clips(app.clips.settings.on, &app.clips_hotkey_label);
         t.set_paused(app.clips.paused());
     }
+}
+
+// Clip sets page.
+
+/// A click or key on the sets page.
+#[derive(Clone, Debug)]
+pub enum SetsMsg {
+    NameEdited(String),
+    Save,
+    Load(std::path::PathBuf),
+    /// Update or Delete was clicked: ask first.
+    Ask(super::Confirm),
+    /// The question was answered yes.
+    Confirmed,
+    Cancel,
+    Undo,
+    OpenFolder,
+    Back,
+}
+
+pub fn on_sets(app: &mut App, msg: SetsMsg) -> Task<Message> {
+    let c = &mut app.clips;
+    match msg {
+        SetsMsg::NameEdited(name) => c.set_name = name,
+        SetsMsg::Save => c.save_set(),
+        SetsMsg::Load(path) => c.load_set(&path),
+        SetsMsg::Ask(confirm) => c.confirm = Some(confirm),
+        SetsMsg::Confirmed => match c.confirm.take() {
+            Some(super::Confirm::Delete(path)) => c.delete_set(&path),
+            Some(super::Confirm::Update(path)) => c.update_set(&path),
+            None => {}
+        },
+        SetsMsg::Cancel => c.confirm = None,
+        SetsMsg::Undo => c.undo_switch(),
+        SetsMsg::OpenFolder => {
+            let dir = c.sets_dir().to_path_buf();
+            let _ = std::fs::create_dir_all(&dir);
+            if let Err(e) = opener::open(&dir) {
+                c.sets_outcome = Some(Err(format!("Couldn't open the folder: {e}")));
+            }
+        }
+        SetsMsg::Back => return back(app),
+    }
+    Task::none()
+}
+
+/// The tray's Clip sets… or Settings' Manage clip sets: the popup on its
+/// sets page.
+pub fn show_sets(app: &mut App) -> Task<Message> {
+    show(app).chain(open_sets(app))
 }
