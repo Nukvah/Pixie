@@ -75,6 +75,14 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          # The release text is docs/releases/X.Y.Z.md without its title line.
+          notes="docs/releases/${GITHUB_REF_NAME#v}.md"
+          if [ -f "$notes" ]; then
+            sed '1{/^# /d}' "$notes" > "$RUNNER_TEMP/notes.md"
+            set -- --notes-file "$RUNNER_TEMP/notes.md"
+          else
+            set -- --generate-notes
+          fi
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --draft \
-            --title "Pixie ${GITHUB_REF_NAME#v}" --generate-notes \
+            --title "Pixie ${GITHUB_REF_NAME#v}" "$@" \
             dist/Pixie-*-setup-x64.exe dist/latest.json dist/latest.json.sig

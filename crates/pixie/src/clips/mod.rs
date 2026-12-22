@@ -15,6 +15,7 @@ mod textfile;
 pub mod view;
 #[cfg(windows)]
 pub mod win;
+mod wisp;
 
 use std::collections::HashMap;
 use std::path::PathBuf;

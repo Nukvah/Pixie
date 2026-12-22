@@ -89,11 +89,14 @@ to another computer's folder to move it.
 
 The clipboard history began as Wisp, a separate app. The first time Pixie
 starts on a computer with Wisp's history, it copies the clips, images, clip
-sets and Wisp's settings over; Wisp's own folder is left as it was.
+sets and Wisp's settings over; Wisp's own folder is left as it was. Both
+apps want Alt+V, so if Wisp is still installed Pixie also offers, once, to
+uninstall it. Say no and you can still remove it later in Settings › Apps ›
+Installed apps.
 
 ## Install (Windows)
 
-Download `Pixie-1.0.1-setup-x64.exe` from the
+Download `Pixie-1.1.0-setup-x64.exe` from the
 [releases](https://github.com/Nukvah/Pixie/releases) and run it. It asks for
 administrator rights once, because it also installs the indexer service that
 makes whole-drive file search fast. Pixie goes in `C:\Program Files\Pixie`;
@@ -282,12 +285,8 @@ checkout) and commit the result.
 
 ### Not done yet
 
-- Tray icon and starting with the computer (the indexer service already starts with Windows)
-- Saving the index to disk, so the indexer starts without rereading drives
 - Indexing on Debian (fanotify), drives that are not NTFS, and network drives
-- Typo tolerance (one wrong letter), Shift+Enter to run as administrator, rename
 - `pixie toggle` for Wayland desktops, where apps can't grab a global key
-- Light theme and a settings window
 
 ## Licence
 
