@@ -42,7 +42,7 @@ VIAddVersionKey "ProductName" "${APP}"
 VIAddVersionKey "ProductVersion" "${VERSION}"
 VIAddVersionKey "FileVersion" "${VERSION}"
 VIAddVersionKey "FileDescription" "${APP} setup"
-VIAddVersionKey "LegalCopyright" "Pixie contributors"
+VIAddVersionKey "LegalCopyright" "Copyright 2026 xzpy"
 
 !include "MUI2.nsh"
 !include "LogicLib.nsh"
@@ -130,6 +130,9 @@ Section "Pixie" SecApp
   SetOutPath "$INSTDIR"
   File "/oname=${EXE}" "${DIST}\${EXE}"
   File "/oname=pixie.ico" "pixie.ico"
+  File "/oname=NOTICE.txt" "..\..\NOTICE"
+  File "/oname=LICENSE-MIT.txt" "..\..\LICENSE-MIT"
+  File "/oname=LICENSE-APACHE.txt" "..\..\LICENSE-APACHE"
   !ifdef LICENSES
     File "/oname=THIRD-PARTY-LICENSES.txt" "${LICENSES}"
   !endif
@@ -273,6 +276,9 @@ Section "un.Pixie" UnSecApp
   Delete "$INSTDIR\${EXE}"
   Delete "$INSTDIR\${INDEXER}"
   Delete "$INSTDIR\pixie.ico"
+  Delete "$INSTDIR\NOTICE.txt"
+  Delete "$INSTDIR\LICENSE-MIT.txt"
+  Delete "$INSTDIR\LICENSE-APACHE.txt"
   Delete "$INSTDIR\THIRD-PARTY-LICENSES.txt"
   Delete "$INSTDIR\uninstall.exe"
   RMDir "$INSTDIR"

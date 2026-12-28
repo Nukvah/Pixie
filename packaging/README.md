@@ -39,6 +39,8 @@ For the whole computer, so it asks for administrator rights once:
 - Pixie is started through Explorer, never by the installer itself, so it runs as the
   signed-in user and not as administrator.
 - Installed apps lists Pixie with its icon, version and size.
+- `NOTICE.txt`, `LICENSE-MIT.txt` and `LICENSE-APACHE.txt` (the files in the repository root)
+  are installed next to the program, with `THIRD-PARTY-LICENSES.txt`.
 - Wisp (the clipboard manager that became part of Pixie) is not touched by the installer. It is
   installed per user, while this one runs as administrator, maybe as another account, and
   silently in an update. Instead Pixie itself, the first time it starts in the open, offers to

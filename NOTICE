@@ -1,0 +1,17 @@
+Pixie
+Copyright 2026 xzpy
+
+https://github.com/Nukvah/Pixie
+
+Pixie is licensed under either of the MIT licence (LICENSE-MIT) or the Apache License,
+Version 2.0 (LICENSE-APACHE), at your option.
+
+Pixie includes work from these projects:
+
+- Wisp (https://github.com/Nukvah/Wisp): the clipboard history began as this separate app.
+  Copyright (c) 2026 Xzpy909, under the MIT licence.
+- quiet-icons (https://github.com/Nukvah/quiet-icons): the stroke icons and the file-type
+  icons.
+
+The Rust crates Pixie is built from are listed with their licences in
+THIRD-PARTY-LICENSES.txt, which the installer puts next to the program.

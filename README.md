@@ -311,4 +311,5 @@ checkout) and commit the result.
 ## Licence
 
 Pixie is licensed under either of [MIT](LICENSE-MIT) or
-[Apache 2.0](LICENSE-APACHE), at your option.
+[Apache 2.0](LICENSE-APACHE), at your option. Copyright 2026 xzpy; the
+[NOTICE](NOTICE) file also credits the projects Pixie includes work from.
